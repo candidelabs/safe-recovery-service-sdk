@@ -158,6 +158,19 @@ describe("RecoveryByServiceGuardian module selection", () => {
         expect(calls[1].body.moduleAddress).toBe(V1_MODULE);
     });
 
+    it("passes allowInsecureTransport to the recovery it creates", async () => {
+        const insecure = new RecoveryByServiceGuardian("http://recovery.internal", 11155111n, {
+            authentication: { bearerToken: "bearer-0123456789abcdef" },
+            allowInsecureTransport: true,
+        });
+        const calls = mockFetch({ body: recoveryRequest() }, { body: { success: true } });
+        await insecure.createAndExecuteRecoveryRequest(ACCOUNT, [NEW_OWNER], 1, GUARDIAN, "0xsig", V2_MODULE);
+        expect(calls.map((call) => call.url)).toEqual([
+            "http://recovery.internal/v1/recoveries/create",
+            "http://recovery.internal/v1/recoveries/execute",
+        ]);
+    });
+
     it("asks for moduleAddress on a network without a fallback", async () => {
         mockFetch({
             body: {

@@ -89,7 +89,7 @@ Both accept an ERC-6492-wrapped signature (`wrapSignatureErc6492()`) for an acco
 
 **Verified-target token** (`TargetVerification`): one OTP proves control of an email address or phone number; the token replaces the second code of a registration or subscription and unlocks the account lookup and the sponsored deployment. It never appears in an error: `sendHttpRequest` redacts `verifiedTargetToken`, the `Authorization` header and the API key segment from error contexts.
 
-**Service authentication** (`options.authentication` on the service): every class takes `authentication: {apiKey}` (path segment) or `{bearerToken}` (header), never both, through `ServiceClient`.
+**Service authentication** (`options.authentication` on the service): every class takes `authentication: {apiKey}` (path segment) or `{bearerToken}` (header), never both, through `ServiceClient`. It goes only to an `https://` endpoint, or `http://` on loopback, unless `allowInsecureTransport` is set; transport errors kept as causes have the credentials redacted.
 
 ### Recovery Process
 0. Pick the recovery module the Safe has enabled and holds its guardians on (`getNetworkConfig().modules`); every flow is bound to it

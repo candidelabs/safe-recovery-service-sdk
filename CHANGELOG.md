@@ -40,7 +40,7 @@ JavaScript callers that read the old result fields get `undefined`, not an error
 ### Added
 
 - **Recovery modules:** `SocialRecoveryModuleV0_2_0GracePeriodSelector`, `SUPPORTED_RECOVERY_MODULES`, `getRecoveryModuleInfo()`. `RecoveryByGuardian.getRecoveryHash()` (the digest guardians sign, for v0.1.0 and v0.2.0), `listRecoveryRequests()` (filters, order, paging) and `getRecoveryRequestById()`.
-- **Service authentication:** every class and `getNetworkConfig` take `authentication: { apiKey }` (sent as the first path segment) or `{ bearerToken }` (sent as `Authorization: Bearer`).
+- **Service authentication:** every class and `getNetworkConfig` take `authentication: { apiKey }` (sent as the first path segment) or `{ bearerToken }` (sent as `Authorization: Bearer`). It is sent only to an `https://` endpoint, or `http://` on loopback, unless `allowInsecureTransport` is set.
 - **`getNetworkConfig`** is exported, and `NetworkConfig` gains `modules`, `guardianAddress`, `counterfactualAccounts` and `sponsorships.deployment`.
 - **SIWE:** every `*SiweStatementToSign` method takes optional `{ expirationTime, notBefore }`. The service accepts a message for 5 minutes, or until its `expirationTime` but at most 24 hours; `SIWE_MESSAGE_MAX_AGE_MS`, `SIWE_MESSAGE_MAX_LIFETIME_MS`.
 - **ERC-6492:** `wrapSignatureErc6492()`, `unwrapSignatureErc6492()`, `isErc6492Signature()`, for accounts that register or subscribe before they are deployed.

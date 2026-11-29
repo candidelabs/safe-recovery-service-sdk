@@ -70,8 +70,20 @@ export type ServiceAuthentication =
 
 /** Options shared by every class that calls the service. */
 export type ServiceOptions = {
-    /** The secret of a service that sets `options.authentication`. Omit for an open service. */
+    /**
+     * The secret of a service that sets `options.authentication`. Omit for an
+     * open service. It is sent only to an `https://` service endpoint, or an
+     * `http://` one on a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`),
+     * unless `allowInsecureTransport` is set.
+     */
     authentication?: ServiceAuthentication;
+    /**
+     * Send `authentication` to an `http://` service endpoint on a host other than
+     * loopback, e.g. a service on a private network or behind a VPN that you
+     * trust to protect it. Anyone on the path can read and replay the secret.
+     * Off by default.
+     */
+    allowInsecureTransport?: boolean;
 };
 
 export type JsonRpcResult = Record<string, unknown> | unknown[];
@@ -91,7 +103,36 @@ const REDACTED = "[redacted]";
 type RequestDescription = {
     /** The URL to show, with an API key replaced by `:apiKey`. */
     displayUrl?: string;
+    /** Strings replaced by `[redacted]` in the messages of the errors kept as causes (the credentials). */
+    secrets?: string[];
 };
+
+function redactSecrets(text: string, secrets: string[]): string {
+    let redacted = text;
+    for (const secret of secrets) {
+        if (secret.length > 0) redacted = redacted.split(secret).join(REDACTED);
+    }
+    return redacted;
+}
+
+/**
+ * A copy of an error and its causes, with the secrets taken out of their
+ * messages and stacks. Only `name`, `message`, `stack`, `code` and `cause` are
+ * kept: other fields (such as undici's `input`) may quote the URL.
+ */
+function redactedError(error: Error, secrets: string[], depth = 0): Error {
+    const cause = error.cause instanceof Error && depth < 8
+        ? redactedError(error.cause, secrets, depth + 1)
+        : undefined;
+    const copy = new Error(redactSecrets(error.message, secrets), cause ? { cause } : undefined);
+    copy.name = error.name;
+    copy.stack = error.stack === undefined ? undefined : redactSecrets(error.stack, secrets);
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" || typeof code === "number") {
+        (copy as Error & { code?: string | number }).code = code;
+    }
+    return copy;
+}
 
 function redactedRequestOptions(requestOptions: RequestInit): string {
     const headers: Record<string, string> = { ...(requestOptions.headers as Record<string, string> | undefined) };
@@ -131,6 +172,7 @@ export async function sendHttpRequest(
     let requestOptions: RequestInit;
     let params;
     const displayUrl = description.displayUrl ?? rpcUrl;
+    const secrets = description.secrets ?? [];
     const rawBody = JSON.stringify(
         body,
         (_key, value) =>
@@ -171,7 +213,8 @@ export async function sendHttpRequest(
     try{
         fetchResult = await fetch(params, requestOptions);
     }catch(err){
-        const error = ensureError(err);
+        // a transport error may quote the URL, and with it the API key
+        const error = redactedError(ensureError(err), secrets);
         throw new SafeRecoveryServiceSdkError(
             "UNKNOWN_ERROR",
             error.message,
@@ -184,8 +227,8 @@ export async function sendHttpRequest(
     try{
         response = await fetchResult.json();
     }catch(err){
-        // not JSON (e.g. a proxy's error page): answered by the HTTP status
-        const error = ensureError(err);
+        // not JSON (e.g. a proxy's error page, which may quote the path): answered by the HTTP status
+        const error = redactedError(ensureError(err), secrets);
         const statusCode = String(fetchResult.status);
         throw new SafeRecoveryServiceSdkError(
             !fetchResult.ok && statusCode in HttpErrorCodeDict ? HttpErrorCodeDict[statusCode] : "UNKNOWN_ERROR",
@@ -232,10 +275,10 @@ export class ServiceClient {
     private readonly apiKey?: string;
     private readonly bearerToken?: string;
 
-    constructor(serviceEndpoint: string, authentication?: ServiceAuthentication) {
+    constructor(serviceEndpoint: string, options: ServiceOptions = {}) {
         this.serviceEndpoint = serviceEndpoint;
         this.base = serviceEndpoint.replace(/\/+$/, "");
-        const { apiKey, bearerToken } = (authentication ?? {}) as { apiKey?: string; bearerToken?: string };
+        const { apiKey, bearerToken } = (options.authentication ?? {}) as { apiKey?: string; bearerToken?: string };
         if (apiKey !== undefined && bearerToken !== undefined) {
             throw new SafeRecoveryServiceSdkError(
                 "BAD_DATA",
@@ -253,6 +296,9 @@ export class ServiceClient {
                 "BAD_DATA",
                 "authentication.bearerToken must be a non-empty string",
             );
+        }
+        if (apiKey !== undefined || bearerToken !== undefined) {
+            assertCredentialTransport(serviceEndpoint, options.allowInsecureTransport === true);
         }
         this.apiKey = apiKey;
         this.bearerToken = bearerToken;
@@ -280,8 +326,52 @@ export class ServiceClient {
     request(path: string, body: JsonRpcParam, method: "post" | "get" = "post"): Promise<JsonRpcResult> {
         return sendHttpRequest(this.url(path), body, method, this.headers(), {
             displayUrl: this.displayUrl(path),
+            secrets: this.secrets(),
         });
     }
+
+    /** The credentials, as sent and as a URL may show them. */
+    private secrets(): string[] {
+        const secrets: string[] = [];
+        if (this.apiKey !== undefined) secrets.push(this.apiKey, encodeURIComponent(this.apiKey));
+        if (this.bearerToken !== undefined) secrets.push(this.bearerToken);
+        return secrets;
+    }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host === "[::1]" ||
+        /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+const ENDPOINT_NOT_A_URL = "the service endpoint must be an absolute http(s) URL when authentication is set";
+
+/**
+ * Refuses to send credentials where they would travel in cleartext: the
+ * endpoint must be an absolute `https://` URL, or `http://` on a loopback host
+ * (local development, an SSH tunnel), unless the caller allows insecure
+ * transport. The messages never quote the endpoint, which may carry userinfo.
+ */
+function assertCredentialTransport(serviceEndpoint: string, allowInsecureTransport: boolean): void {
+    let url: URL;
+    try {
+        url = new URL(serviceEndpoint);
+    } catch {
+        throw new SafeRecoveryServiceSdkError("BAD_DATA", ENDPOINT_NOT_A_URL);
+    }
+    if (url.protocol === "https:") return;
+    if (url.protocol !== "http:") {
+        throw new SafeRecoveryServiceSdkError("BAD_DATA", ENDPOINT_NOT_A_URL);
+    }
+    if (isLoopbackHost(url.hostname) || allowInsecureTransport) return;
+    throw new SafeRecoveryServiceSdkError(
+        "BAD_DATA",
+        "authentication is sent only to an https:// service endpoint, or http:// on localhost: " +
+            "set allowInsecureTransport to send it over http:// on a network you trust",
+    );
 }
 
 export type RecoveryRateLimit = {
@@ -341,11 +431,12 @@ export type NetworkConfig = {
  * @param serviceEndpoint - Base URL of the recovery service.
  * @param chainId - Chain ID of the network.
  * @param options.authentication - The service's API key or bearer token, if it requires one.
+ * @param options.allowInsecureTransport - Send it over `http://` to a host other than loopback (off by default).
  */
 export async function getNetworkConfig(
     serviceEndpoint: string, chainId: bigint, options: ServiceOptions = {}
 ): Promise<NetworkConfig> {
-    const client = new ServiceClient(serviceEndpoint, options.authentication);
+    const client = new ServiceClient(serviceEndpoint, options);
     const networkConfig = await client.request(
         "/v1/config/getNetworkConfig",
         {

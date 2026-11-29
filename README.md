@@ -46,6 +46,8 @@ const config = await getNetworkConfig(serviceUrl, chainId, auth);
 
 Setting both is refused. Neither secret ever appears in an error's message or context (the key segment reads `:apiKey`).
 
+The secret is sent only to an `https://` service URL, or to `http://` on a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) for local development; any other URL is refused when the class is built. For a service on a private network or behind a VPN you trust, set `allowInsecureTransport: true` next to `authentication`.
+
 ---
 
 ## Recovery modules

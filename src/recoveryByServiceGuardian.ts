@@ -154,7 +154,9 @@ export class RecoveryByServiceGuardian {
    * @param serviceEndpoint - Base URL of the recovery service.
    * @param chainId - Blockchain chain ID.
    * @param overrides - Optional overrides for SIWE domain and URI, and the
-   *   service's API key or bearer token (`authentication`) if it requires one.
+   *   service's API key or bearer token (`authentication`) if it requires one,
+   *   with `allowInsecureTransport` to send it over `http://` to a host other
+   *   than loopback (off by default).
    */
   constructor(
       serviceEndpoint: string,
@@ -168,8 +170,11 @@ export class RecoveryByServiceGuardian {
       this.chainId = chainId;
       this.siweDomain = overrides.siweDomain?? "service://safe-recovery-service";
       this.siweUri = overrides.siweUri?? "service://safe-recovery-service";
-      this.serviceOptions = { authentication: overrides.authentication };
-      this.client = new ServiceClient(serviceEndpoint, overrides.authentication);
+      this.serviceOptions = {
+          authentication: overrides.authentication,
+          allowInsecureTransport: overrides.allowInsecureTransport,
+      };
+      this.client = new ServiceClient(serviceEndpoint, overrides);
   }
 
   private siweMessage(
@@ -457,7 +462,6 @@ export class RecoveryByServiceGuardian {
                     channel,
                     channelTarget,
                     message: siweMessage,
-                    eip1271SiweContractSignature
                 }
             }
         );
@@ -695,7 +699,6 @@ export class RecoveryByServiceGuardian {
                 context:{
                     registrationId,
                     message: siweMessage,
-                    eip1271SiweContractSignature,
                 }
             }
         );

@@ -133,6 +133,7 @@ export class RecoveryByGuardian {
    *   `SocialRecoveryModuleV0_2_0GracePeriodSelector` (v0.2.0) value, or any
    *   address listed in `getNetworkConfig().modules`.
    * @param options.authentication - The service's API key or bearer token, if it requires one.
+   * @param options.allowInsecureTransport - Send it over `http://` to a host other than loopback (off by default).
    */
   constructor(
       serviceEndpoint: string,
@@ -143,7 +144,7 @@ export class RecoveryByGuardian {
       this.serviceEndpoint = serviceEndpoint;
       this.chainId = chainId;
       this.recoveryModuleAddress = recoveryModuleAddress;
-      this.client = new ServiceClient(serviceEndpoint, options.authentication);
+      this.client = new ServiceClient(serviceEndpoint, options);
   }
 
   /**
@@ -469,7 +470,6 @@ export class RecoveryByGuardian {
                 context:{
                     id,
                     signer: guardianAddress,
-                    signature: guardianSignature
                 }
             }
         );

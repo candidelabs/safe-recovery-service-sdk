@@ -50,6 +50,7 @@ export class Alerts {
    * @param overrides.siweDomain - Target SIWE domain.
    * @param overrides.siweUri - Target SIWE URI..
    * @param overrides.authentication - The service's API key or bearer token, if it requires one.
+   * @param overrides.allowInsecureTransport - Send it over `http://` to a host other than loopback (off by default).
    * @example
    * ```ts
    * const alerts = new Alerts("https://safe-recovery.example", 1n, {
@@ -70,7 +71,7 @@ export class Alerts {
       this.chainId = chainId;
       this.siweDomain = overrides.siweDomain?? "service://safe-recovery-service";
       this.siweUri = overrides.siweUri?? "service://safe-recovery-service";
-      this.client = new ServiceClient(serviceEndpoint, overrides.authentication);
+      this.client = new ServiceClient(serviceEndpoint, overrides);
   }
 
   /**
@@ -322,7 +323,6 @@ export class Alerts {
                     channel,
                     target: channelTarget,
                     siweMessage,
-                    signature: siweOwnerSignature,
                     response: JSON.stringify(
                         response,
                         (key, value) =>

@@ -62,10 +62,11 @@ export class TargetVerification {
     /**
      * @param serviceEndpoint - Base URL of the recovery service.
      * @param options.authentication - The service's API key or bearer token, if it requires one.
+     * @param options.allowInsecureTransport - Send it over `http://` to a host other than loopback (off by default).
      */
     constructor(serviceEndpoint: string, options: ServiceOptions = {}) {
         this.serviceEndpoint = serviceEndpoint;
-        this.client = new ServiceClient(serviceEndpoint, options.authentication);
+        this.client = new ServiceClient(serviceEndpoint, options);
     }
 
     /**

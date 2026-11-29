@@ -8,6 +8,8 @@ import {
 import { SafeRecoveryServiceSdkError, isAccountNotDeployedError } from "../../src/errors";
 import { TargetVerification } from "../../src/targetVerification";
 import { RecoveryByServiceGuardian } from "../../src/recoveryByServiceGuardian";
+import { RecoveryByGuardian } from "../../src/recoveryByGuardian";
+import { Alerts } from "../../src/alerts";
 
 const API_KEY = "k3y-0123456789abcdef";
 const BEARER = "bearer-0123456789abcdef";
@@ -38,7 +40,7 @@ describe("service authentication", () => {
     });
 
     it("refuses both an API key and a bearer token", () => {
-        expect(() => new ServiceClient(SERVICE, { apiKey: API_KEY, bearerToken: BEARER } as any))
+        expect(() => new ServiceClient(SERVICE, { authentication: { apiKey: API_KEY, bearerToken: BEARER } as any }))
             .toThrow("either apiKey or bearerToken");
     });
 
@@ -56,6 +58,120 @@ describe("service authentication", () => {
         const bearerError = await withBearer.requestVerification("sms", "+15555550123").catch((e) => e);
         expect(bearerError.code).toBe("HTTP_UNAUTHORIZED");
         expect(bearerError.stringify()).not.toContain(BEARER);
+    });
+});
+
+describe("credential transport", () => {
+    const withKey = { authentication: { apiKey: API_KEY } };
+    const withBearer = { authentication: { bearerToken: BEARER } };
+
+    it("refuses to send credentials over http:// to a host other than loopback", async () => {
+        for (const options of [withKey, withBearer]) {
+            let error: any;
+            try {
+                new TargetVerification("http://recovery.example", options);
+            } catch (e) {
+                error = e;
+            }
+            expect(error).toBeInstanceOf(SafeRecoveryServiceSdkError);
+            expect(error.code).toBe("BAD_DATA");
+            expect(error.message).toContain("allowInsecureTransport");
+            expect(error.stringify()).not.toContain(API_KEY);
+            expect(error.stringify()).not.toContain(BEARER);
+        }
+        expect(() => new RecoveryByServiceGuardian("http://10.0.0.5:3004", 1n, withBearer)).toThrow("https://");
+        expect(() => new Alerts("http://recovery.internal", 1n, withKey)).toThrow("https://");
+        expect(() => new RecoveryByGuardian("http://recovery.internal", 1n, ACCOUNT, withKey)).toThrow("https://");
+        await expect(getNetworkConfig("http://recovery.example", 1n, withBearer)).rejects.toThrow("https://");
+    });
+
+    it("sends credentials over https://, or http:// on loopback", () => {
+        for (const endpoint of [
+            SERVICE,
+            "http://localhost:3004",
+            "http://LOCALHOST:3004/",
+            "http://app.localhost",
+            "http://127.0.0.1:3004",
+            "http://[::1]:3004",
+        ]) {
+            expect(() => new ServiceClient(endpoint, withKey)).not.toThrow();
+            expect(() => new ServiceClient(endpoint, withBearer)).not.toThrow();
+        }
+    });
+
+    it("sends credentials over http:// with allowInsecureTransport", async () => {
+        const calls = mockFetch({ body: { name: "sepolia", chainId: 1, sponsorships: {} } });
+        await getNetworkConfig("http://recovery.internal:3004", 1n, { ...withBearer, allowInsecureTransport: true });
+        expect(calls[0].url).toBe("http://recovery.internal:3004/v1/config/getNetworkConfig?chainId=1");
+        expect(calls[0].headers.Authorization).toBe(`Bearer ${BEARER}`);
+    });
+
+    it("leaves an open service on http:// alone", () => {
+        expect(() => new ServiceClient("http://recovery.example")).not.toThrow();
+    });
+
+    it("refuses credentials with an endpoint that is not an absolute http(s) URL", () => {
+        for (const endpoint of ["recovery.example", "ftp://recovery.example"]) {
+            let error: any;
+            try {
+                new ServiceClient(endpoint, withKey);
+            } catch (e) {
+                error = e;
+            }
+            expect(error.code).toBe("BAD_DATA");
+            expect(error.message).toContain("absolute http(s) URL");
+            expect(error.stringify()).not.toContain(API_KEY);
+        }
+    });
+
+    it("redacts the credentials from transport errors", async () => {
+        globalThis.fetch = jest.fn(async (input: any) => {
+            const url = String(input);
+            const invalidUrl = Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL", input: url });
+            throw new TypeError(`Failed to parse URL from ${url}`, { cause: invalidUrl });
+        }) as unknown as typeof fetch;
+        // a key with a space: the URL carries it percent-encoded
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n, { authentication: { apiKey: "k3y with space" } });
+        const error = await guardian.getSponsoredDeployment(ACCOUNT).catch((e) => e);
+        expect(error.code).toBe("UNKNOWN_ERROR");
+        expect(error.message).toContain(`${SERVICE}/[redacted]/v1/auth/accounts/deployment`);
+        expect(error.stringify()).not.toContain("k3y");
+        expect(String(error.cause.stack)).not.toContain("k3y");
+        expect(error.cause.cause.code).toBe("ERR_INVALID_URL");
+        expect(error.cause.cause.input).toBeUndefined();
+    });
+});
+
+describe("local errors", () => {
+    const SIGNATURE = "0x" + "ab".repeat(65);
+
+    it("keep signatures out of the contexts of malformed answers", async () => {
+        mockFetch({ body: {} });
+        const recovery = new RecoveryByGuardian(SERVICE, 1n, SocialRecoveryModuleV0_2_0GracePeriodSelector.After3Minutes);
+        const signError = await recovery.submitGuardianSignatureForRecoveryRequest("r1", ACCOUNT, SIGNATURE).catch((e) => e);
+        expect(signError.code).toBe("BAD_DATA");
+        expect(signError.context).toEqual({ id: "r1", signer: ACCOUNT });
+
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n);
+        mockFetch({ body: {} });
+        const registerError = await guardian
+            .createRegistrationToRecovery(ACCOUNT, "email", "user@example.com", "siwe", SIGNATURE)
+            .catch((e) => e);
+        expect(registerError.code).toBe("BAD_DATA");
+        expect(registerError.stringify()).not.toContain(SIGNATURE);
+
+        mockFetch({ body: {} });
+        const deleteError = await guardian.deleteRegistration("reg1", "siwe", SIGNATURE).catch((e) => e);
+        expect(deleteError.code).toBe("BAD_DATA");
+        expect(deleteError.stringify()).not.toContain(SIGNATURE);
+
+        mockFetch({ body: {} });
+        const alerts = new Alerts(SERVICE, 1n);
+        const subscribeError = await alerts
+            .createSubscription(ACCOUNT, ACCOUNT, "email", "user@example.com", "siwe", SIGNATURE)
+            .catch((e) => e);
+        expect(subscribeError.code).toBe("BAD_DATA");
+        expect(subscribeError.stringify()).not.toContain(SIGNATURE);
     });
 });
 
