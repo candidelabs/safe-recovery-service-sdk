@@ -250,6 +250,12 @@ export async function sendHttpRequest(
             (fetchResult.type === "opaqueredirect" || (fetchResult.status >= 300 && fetchResult.status < 400))
         ) {
             const status = fetchResult.status > 0 ? ` (HTTP ${fetchResult.status})` : "";
+            // its body is released unread, and its Location never read
+            try {
+                fetchResult.body?.cancel().catch(() => undefined);
+            } catch {
+                /* the redirect error is the one thrown */
+            }
             throw new SafeRecoveryServiceSdkError(
                 "UNKNOWN_ERROR",
                 `${displayUrl} answered with a redirect${status}, which a request that carries a secret does not follow`,
@@ -283,7 +289,8 @@ export async function sendHttpRequest(
             typeof response === "object" && response !== null && !Array.isArray(response) && "code" in response;
         if (isErrorBody || !fetchResult.ok) {
             const err = (isErrorBody ? response : {}) as { code?: unknown; message?: unknown; details?: unknown };
-            const errno = typeof err.code === "number" ? err.code : fetchResult.status;
+            // the HTTP status, whatever the body says; a 2xx answer with an error body goes by its `code`
+            const errno = !fetchResult.ok || typeof err.code !== "number" ? fetchResult.status : err.code;
             const codeString = String(errno);
             const message = typeof err.message === "string"
                 ? err.message

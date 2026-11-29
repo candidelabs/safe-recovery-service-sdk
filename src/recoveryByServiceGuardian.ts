@@ -524,11 +524,11 @@ export class RecoveryByServiceGuardian {
         typeof response["registrationId"] !== 'string' ||
         typeof response["guardianAddress"] !== 'string'
     ){
+        // the answer of a request that carries a token is not quoted
         throw new SafeRecoveryServiceSdkError(
             "BAD_DATA",
             `${this.client.displayUrl(path)} failed`,
             {
-                cause:ensureError(response),
                 context:{
                     account: accountAddress,
                     chainId: parseInt(this.chainId.toString()),
@@ -988,11 +988,27 @@ export class RecoveryByServiceGuardian {
     const timeoutMs = options.timeoutMs ?? DEFAULT_DEPLOYMENT_TIMEOUT_MS;
     const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_DEPLOYMENT_POLL_INTERVAL_MS;
     const deadline = Date.now() + timeoutMs;
+    let attempts: number | undefined;
     for (;;) {
+        // no read starts once the time is up
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            throw new SafeRecoveryServiceSdkError(
+                "TIMEOUT",
+                `the sponsored deployment is still pending after ${timeoutMs} ms`,
+                {
+                    context:{
+                        account: accountAddress,
+                        chainId: parseInt(this.chainId.toString()),
+                        ...(attempts !== undefined ? { attempts } : {}),
+                    }
+                }
+            );
+        }
         let deployment: SponsoredDeploymentState | null;
         try {
             // each read is bounded by the time left, so a stalled request cannot outlast the wait
-            deployment = await this.readSponsoredDeployment(accountAddress, Math.max(deadline - Date.now(), 1));
+            deployment = await this.readSponsoredDeployment(accountAddress, remaining);
         } catch (err) {
             if (err instanceof SafeRecoveryServiceSdkError && err.code === "TIMEOUT") {
                 throw new SafeRecoveryServiceSdkError(
@@ -1024,21 +1040,9 @@ export class RecoveryByServiceGuardian {
         if (deployment.status !== "pending") {
             return deployment;
         }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-            throw new SafeRecoveryServiceSdkError(
-                "TIMEOUT",
-                `the sponsored deployment is still pending after ${timeoutMs} ms`,
-                {
-                    context:{
-                        account: accountAddress,
-                        chainId: parseInt(this.chainId.toString()),
-                        attempts: deployment.attempts,
-                    }
-                }
-            );
-        }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+        attempts = deployment.attempts;
+        const left = Math.max(deadline - Date.now(), 0);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, left)));
     }
   }
 }

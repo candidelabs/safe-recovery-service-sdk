@@ -176,6 +176,18 @@ describe("credential transport", () => {
         expect(error.stringify()).not.toContain(API_KEY);
     });
 
+    it("releases the body of a redirect it does not follow", async () => {
+        const response = new Response("<html>moved</html>", { status: 302, headers: { Location: "http://recovery.example/" } });
+        // a failing cancel does not replace the redirect error
+        const cancel = jest.spyOn(response.body!, "cancel").mockRejectedValue(new Error("cancel failed"));
+        globalThis.fetch = jest.fn(async () => response) as unknown as typeof fetch;
+        const error = await new TargetVerification(SERVICE).lookupAccounts(TOKEN).catch((e) => e);
+        expect(error.code).toBe("UNKNOWN_ERROR");
+        expect(error.errno).toBe(302);
+        expect(error.message).toContain("redirect");
+        expect(cancel).toHaveBeenCalledTimes(1);
+    });
+
     it("does not follow redirects with a secret", async () => {
         mockFetch({ status: 307, body: "" });
         const guardian = new RecoveryByServiceGuardian(SERVICE, 1n, withKey);
@@ -230,6 +242,14 @@ describe("local errors", () => {
             .catch((e) => e);
         expect(registerError.code).toBe("BAD_DATA");
         expect(registerError.stringify()).not.toContain(SIGNATURE);
+
+        mockFetch({ body: { registrationId: "reg1", verifiedTargetToken: TOKEN } });
+        const tokenError = await guardian
+            .createRegistrationToRecoveryWithVerifiedTarget(ACCOUNT, "email", "user@example.com", "siwe", SIGNATURE, TOKEN)
+            .catch((e) => e);
+        expect(tokenError.code).toBe("BAD_DATA");
+        expect(tokenError.cause).toBeUndefined();
+        expect(tokenError.stringify()).not.toContain(TOKEN);
 
         mockFetch({ body: {} });
         const deleteError = await guardian.deleteRegistration("reg1", "siwe", SIGNATURE).catch((e) => e);
@@ -308,6 +328,22 @@ describe("service errors", () => {
         expect(error.message).toBe(`${SERVICE}/v1/auth/verification/submit answered a body that is not JSON`);
         expect(error.cause).toBeUndefined();
         expect(error.stringify()).not.toContain("123456");
+    });
+
+    it("takes errno and the code from the HTTP status, not the body's code", async () => {
+        mockFetch({ status: 503, body: { code: 404, message: "Not found" } });
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n);
+        // a 503 is not "no deployment was requested"
+        const error = await guardian.getSponsoredDeployment(ACCOUNT).catch((e) => e);
+        expect(error).toBeInstanceOf(SafeRecoveryServiceSdkError);
+        expect(error.code).toBe("HTTP_SERVICE_UNAVAILABLE");
+        expect(error.errno).toBe(503);
+
+        // a 2xx answer with an error body goes by its code
+        mockFetch({ body: { code: 400, message: "Bad request" } });
+        const legacy = await getNetworkConfig(SERVICE, 1n).catch((e) => e);
+        expect(legacy.code).toBe("HTTP_BAD_REQUEST");
+        expect(legacy.errno).toBe(400);
     });
 
     it("treats a JSON error without a code by its HTTP status", async () => {

@@ -133,6 +133,56 @@ describe("sponsored deployment", () => {
         expect(signals[0].aborted).toBe(true);
     });
 
+    it("starts no read once the time is up", async () => {
+        const pending = { account: ACCOUNT, chainId: 11155111, status: "pending", attempts: 2, requestedAt: "2026-11-25T10:00:00.000Z" };
+        const calls = mockFetch({ body: pending }, { body: { ...pending, status: "deployed" } });
+        // the clock: the deadline, the check before the first read, the time left after it, then past the deadline
+        const realNow = Date.now.bind(Date);
+        const start = realNow();
+        const clock = [start, start, start + 10];
+        const now = jest.spyOn(Date, "now").mockImplementation(() => clock.shift() ?? realNow() + 1000);
+        try {
+            const error = await guardian
+                .waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 1000, timeoutMs: 40 })
+                .catch((e) => e);
+            expect(error.code).toBe("TIMEOUT");
+            expect(error.message).toBe("the sponsored deployment is still pending after 40 ms");
+            expect(error.context.attempts).toBe(2);
+            expect(calls).toHaveLength(1);
+        } finally {
+            now.mockRestore();
+        }
+    });
+
+    it("gives a later read only the time left, its body included", async () => {
+        const pending = { account: ACCOUNT, chainId: 11155111, status: "pending", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" };
+        const starts: number[] = [];
+        let abortedAt = 0;
+        globalThis.fetch = jest.fn(async (_input: any, init: RequestInit = {}) => {
+            starts.push(Date.now());
+            if (starts.length === 1) return new Response(JSON.stringify(pending), { status: 200 });
+            // the second read answers its headers, and its body only fails on the abort
+            const body = new ReadableStream({
+                start(controller) {
+                    init.signal?.addEventListener("abort", () => {
+                        abortedAt = Date.now();
+                        controller.error(new Error("This operation was aborted"));
+                    });
+                },
+            });
+            return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+        }) as unknown as typeof fetch;
+        const error = await guardian
+            .waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 100, timeoutMs: 200 })
+            .catch((e) => e);
+        expect(error.code).toBe("TIMEOUT");
+        expect(error.message).toBe("the sponsored deployment could not be read within 200 ms");
+        expect(starts).toHaveLength(2);
+        // aborted at the wait's deadline (about 100 ms after the second read), not 200 ms after it
+        expect(abortedAt).toBeGreaterThan(0);
+        expect(abortedAt - starts[1]).toBeLessThan(170);
+    });
+
     it("reads without a deadline from getSponsoredDeployment", async () => {
         mockFetch({ body: { account: ACCOUNT, chainId: 11155111, status: "deployed", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" } });
         await guardian.getSponsoredDeployment(ACCOUNT);
