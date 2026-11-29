@@ -1,11 +1,23 @@
-import { AbiCoder, concat, dataSlice, getAddress, hexlify, isHexString } from "ethers";
-import { ensureError, SafeRecoveryServiceSdkError } from "./errors";
+import { AbiCoder, concat, dataSlice, getAddress, hexlify, isAddress, isHexString } from "ethers";
+import { SafeRecoveryServiceSdkError } from "./errors";
 
 /** The 32-byte suffix that marks an ERC-6492 signature. */
 export const ERC6492_MAGIC_SUFFIX =
     "0x6492649264926492649264926492649264926492649264926492649264926492";
 
 const WRAPPER_TYPES = ["address", "bytes", "bytes"];
+
+/**
+ * A BAD_DATA error with a fixed message. The errors of ethers quote their input
+ * (the signature, the account's init data), so none is kept as the cause: the
+ * context keeps only its code (e.g. `BUFFER_OVERRUN`).
+ */
+function badData(message: string, err?: unknown): SafeRecoveryServiceSdkError {
+    const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+    return new SafeRecoveryServiceSdkError("BAD_DATA", message, {
+        ...(typeof code === "string" ? { context: { ethersCode: code } } : {}),
+    });
+}
 
 /** The deployment call of an account that is not deployed yet, and the signature it wraps. */
 export type Erc6492Signature = {
@@ -48,23 +60,23 @@ export function wrapSignatureErc6492(
     factoryCalldata: string,
     signature: string,
 ): string {
+    if (typeof factory !== "string" || !isAddress(factory)) {
+        throw badData("invalid ERC-6492 input: factory must be an address");
+    }
+    if (!isHexString(factoryCalldata, true) || !isHexString(signature, true)) {
+        throw badData("invalid ERC-6492 input: factoryCalldata and signature must be 0x-prefixed hex strings of whole bytes");
+    }
+    if (isErc6492Signature(signature)) {
+        throw badData("invalid ERC-6492 input: the signature is already wrapped with ERC-6492");
+    }
     try {
-        if (!isHexString(factoryCalldata) || !isHexString(signature)) {
-            throw new Error("factoryCalldata and signature must be 0x-prefixed hex strings");
-        }
-        if (isErc6492Signature(signature)) {
-            throw new Error("the signature is already wrapped with ERC-6492");
-        }
         const encoded = AbiCoder.defaultAbiCoder().encode(
             WRAPPER_TYPES,
             [getAddress(factory), factoryCalldata, signature],
         );
         return hexlify(concat([encoded, ERC6492_MAGIC_SUFFIX]));
     } catch (err) {
-        const error = ensureError(err);
-        throw new SafeRecoveryServiceSdkError("BAD_DATA", `invalid ERC-6492 input: ${error.message}`, {
-            cause: error,
-        });
+        throw badData("invalid ERC-6492 input", err);
     }
 }
 
@@ -75,14 +87,14 @@ export function wrapSignatureErc6492(
  */
 export function unwrapSignatureErc6492(signature: string): Erc6492Signature | undefined {
     if (!isErc6492Signature(signature)) return undefined;
+    if (!isHexString(signature, true)) {
+        throw badData("malformed ERC-6492 signature: not a 0x-prefixed hex string of whole bytes");
+    }
     try {
         const body = dataSlice(signature, 0, (signature.length - 2) / 2 - 32);
         const [factory, factoryCalldata, inner] = AbiCoder.defaultAbiCoder().decode(WRAPPER_TYPES, body);
         return { factory: getAddress(factory), factoryCalldata, signature: inner };
     } catch (err) {
-        const error = ensureError(err);
-        throw new SafeRecoveryServiceSdkError("BAD_DATA", "malformed ERC-6492 signature", {
-            cause: error,
-        });
+        throw badData("malformed ERC-6492 signature", err);
     }
 }

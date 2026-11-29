@@ -45,6 +45,42 @@ describe("ERC-6492", () => {
     it("rejects a malformed wrapper", () => {
         expect(() => unwrapSignatureErc6492("0x1234" + ERC6492_MAGIC_SUFFIX.slice(2))).toThrow("malformed");
     });
+
+    it("keeps the signature and the init data out of its errors", () => {
+        const errorOf = (fn: () => unknown): SafeRecoveryServiceSdkError => {
+            try {
+                fn();
+            } catch (e) {
+                return e as SafeRecoveryServiceSdkError;
+            }
+            throw new Error("did not throw");
+        };
+        const wrapped = wrapSignatureErc6492(FACTORY, CALLDATA, SIGNATURE);
+        const secret = SIGNATURE.slice(2);
+
+        // one nibble too many: the suffix is still there, the hex is not whole bytes
+        const oddLength = errorOf(() => unwrapSignatureErc6492("0x0" + wrapped.slice(2)));
+        expect(oddLength.code).toBe("BAD_DATA");
+        expect(oddLength.message).toContain("malformed");
+        expect(oddLength.cause).toBeUndefined();
+        expect(oddLength.stringify()).not.toContain(secret);
+
+        // a wrapper whose offsets point past its end
+        const truncated = errorOf(() => unwrapSignatureErc6492(
+            "0x" + wrapped.slice(2, 2 + 64 * 3) + secret + ERC6492_MAGIC_SUFFIX.slice(2),
+        ));
+        expect(truncated.message).toBe("malformed ERC-6492 signature");
+        expect(truncated.cause).toBeUndefined();
+        expect(truncated.stringify()).not.toContain(secret);
+
+        const oddSignature = errorOf(() => wrapSignatureErc6492(FACTORY, CALLDATA, SIGNATURE + "1"));
+        expect(oddSignature.message).toContain("whole bytes");
+        expect(oddSignature.stringify()).not.toContain(secret);
+
+        const badFactory = errorOf(() => wrapSignatureErc6492("0x4E1DCF7AD4E460CFD30791CCC4F9C8A4F820ec67", CALLDATA, SIGNATURE));
+        expect(badFactory.message).toBe("invalid ERC-6492 input: factory must be an address");
+        expect(badFactory.stringify()).not.toContain(CALLDATA.slice(2));
+    });
 });
 
 describe("SIWE expirationTime", () => {
