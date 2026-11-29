@@ -1,0 +1,136 @@
+import { mockFetch, restoreFetch, SERVICE, TOKEN, ACCOUNT } from "./mockFetch";
+import {
+    getNetworkConfig,
+    ServiceClient,
+    getRecoveryModuleInfo,
+    SocialRecoveryModuleV0_2_0GracePeriodSelector,
+} from "../../src/utils";
+import { SafeRecoveryServiceSdkError, isAccountNotDeployedError } from "../../src/errors";
+import { TargetVerification } from "../../src/targetVerification";
+import { RecoveryByServiceGuardian } from "../../src/recoveryByServiceGuardian";
+
+const API_KEY = "k3y-0123456789abcdef";
+const BEARER = "bearer-0123456789abcdef";
+
+afterEach(restoreFetch);
+
+describe("service authentication", () => {
+    it("sends no credential to an open service", async () => {
+        const calls = mockFetch({ body: { name: "sepolia", chainId: 11155111, sponsorships: {} } });
+        await getNetworkConfig(SERVICE, 11155111n);
+        expect(calls[0].url).toBe(`${SERVICE}/v1/config/getNetworkConfig?chainId=11155111`);
+        expect(calls[0].headers.Authorization).toBeUndefined();
+    });
+
+    it("puts an API key in the first path segment", async () => {
+        const calls = mockFetch({ body: { challengeId: "c1" } });
+        const verification = new TargetVerification(`${SERVICE}/`, { authentication: { apiKey: API_KEY } });
+        await verification.requestVerification("email", "user@example.com");
+        expect(calls[0].url).toBe(`${SERVICE}/${API_KEY}/v1/auth/verification/request`);
+        expect(calls[0].headers.Authorization).toBeUndefined();
+    });
+
+    it("sends a bearer token in the Authorization header", async () => {
+        const calls = mockFetch({ body: { name: "sepolia", chainId: 1, sponsorships: {} } });
+        await getNetworkConfig(SERVICE, 1n, { authentication: { bearerToken: BEARER } });
+        expect(calls[0].url).toBe(`${SERVICE}/v1/config/getNetworkConfig?chainId=1`);
+        expect(calls[0].headers.Authorization).toBe(`Bearer ${BEARER}`);
+    });
+
+    it("refuses both an API key and a bearer token", () => {
+        expect(() => new ServiceClient(SERVICE, { apiKey: API_KEY, bearerToken: BEARER } as any))
+            .toThrow("either apiKey or bearerToken");
+    });
+
+    it("keeps the API key and the bearer token out of error contexts", async () => {
+        mockFetch({ status: 401, body: { code: 401, message: "Invalid API key" } });
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n, { authentication: { apiKey: API_KEY } });
+        const error = await guardian.getSponsoredDeployment(ACCOUNT).catch((e) => e);
+        expect(error).toBeInstanceOf(SafeRecoveryServiceSdkError);
+        expect(error.code).toBe("HTTP_UNAUTHORIZED");
+        expect(error.stringify()).not.toContain(API_KEY);
+        expect(error.context.url).toBe(`${SERVICE}/:apiKey/v1/auth/accounts/deployment`);
+
+        mockFetch({ status: 401, body: { code: 401, message: "Invalid bearer token" } });
+        const withBearer = new TargetVerification(SERVICE, { authentication: { bearerToken: BEARER } });
+        const bearerError = await withBearer.requestVerification("sms", "+15555550123").catch((e) => e);
+        expect(bearerError.code).toBe("HTTP_UNAUTHORIZED");
+        expect(bearerError.stringify()).not.toContain(BEARER);
+    });
+});
+
+describe("service errors", () => {
+    it("carries details.reason and context", async () => {
+        mockFetch({
+            status: 400,
+            body: {
+                code: 400,
+                message: `Account ${ACCOUNT} is not deployed on this network (1)`,
+                details: { reason: "account-not-deployed", sponsoredDeployment: true },
+            },
+        });
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n);
+        const error = await guardian
+            .requestGuardianSignatureChallenge(ACCOUNT, ["0x3333333333333333333333333333333333333333"], 1)
+            .catch((e) => e);
+        expect(error.code).toBe("HTTP_BAD_REQUEST");
+        expect(error.errno).toBe(400);
+        expect(error.reason).toBe("account-not-deployed");
+        expect(error.details).toEqual({ reason: "account-not-deployed", sponsoredDeployment: true });
+        expect(isAccountNotDeployedError(error)).toBe(true);
+        const stringified = JSON.parse(error.stringify());
+        expect(stringified.details.sponsoredDeployment).toBe(true);
+        expect(stringified.context.url).toBe(`${SERVICE}/v1/auth/signature/request`);
+    });
+
+    it("never puts a verified-target token in an error", async () => {
+        mockFetch({ status: 403, body: { code: 403, message: "Invalid or expired verifiedTargetToken" } });
+        const verification = new TargetVerification(SERVICE);
+        const error = await verification.lookupAccounts(TOKEN).catch((e) => e);
+        expect(error.code).toBe("HTTP_FORBIDDEN");
+        expect(error.stringify()).not.toContain(TOKEN);
+        expect(error.stringify()).toContain("[redacted]");
+    });
+
+    it("never puts a one-time code or a signature in an error", async () => {
+        mockFetch({ status: 403, body: { code: 403, message: "Invalid challenge" } });
+        const verification = new TargetVerification(SERVICE);
+        const error = await verification.submitVerification("c1", "987654").catch((e) => e);
+        expect(error.code).toBe("HTTP_FORBIDDEN");
+        expect(error.stringify()).not.toContain("987654");
+        expect(error.stringify()).toContain("c1");
+
+        const signature = "0x" + "5a".repeat(65);
+        mockFetch({ status: 403, body: { code: 403, message: "SIWE Message: invalid signature" } });
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n);
+        const siweError = await guardian.updateAccountMetadata(ACCOUNT, { label: "x" }, "siwe", signature).catch((e) => e);
+        expect(siweError.stringify()).not.toContain(signature);
+    });
+
+    it("answers a response that is not JSON by its HTTP status", async () => {
+        mockFetch({ status: 502, body: "<html>Bad Gateway</html>" });
+        const error = await getNetworkConfig(SERVICE, 1n).catch((e) => e);
+        expect(error.code).toBe("HTTP_BAD_GATEWAY");
+        expect(error.errno).toBe(502);
+    });
+
+    it("treats a JSON error without a code by its HTTP status", async () => {
+        mockFetch({ status: 429, body: { error: "slow down" } });
+        const error = await getNetworkConfig(SERVICE, 1n).catch((e) => e);
+        expect(error.code).toBe("HTTP_TOO_MANY_REQUESTS");
+    });
+
+    it("is not an account-not-deployed error without the reason", () => {
+        expect(isAccountNotDeployedError(new SafeRecoveryServiceSdkError("HTTP_BAD_REQUEST", "x"))).toBe(false);
+        expect(isAccountNotDeployedError(new Error("x"))).toBe(false);
+    });
+});
+
+describe("recovery modules", () => {
+    it("knows the version and grace period of every supported module", () => {
+        expect(getRecoveryModuleInfo(SocialRecoveryModuleV0_2_0GracePeriodSelector.After7Days.toLowerCase()))
+            .toEqual({ address: SocialRecoveryModuleV0_2_0GracePeriodSelector.After7Days, version: "0.2.0", recoveryPeriod: 604800 });
+        expect(getRecoveryModuleInfo("0x949d01d424bE050D09C16025dd007CB59b3A8c66")?.version).toBe("0.1.0");
+        expect(getRecoveryModuleInfo(ACCOUNT)).toBeUndefined();
+    });
+});

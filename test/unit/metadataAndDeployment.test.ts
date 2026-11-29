@@ -1,0 +1,123 @@
+import { SiweMessage } from "siwe";
+import { mockFetch, restoreFetch, SERVICE, TOKEN, ACCOUNT } from "./mockFetch";
+import { RecoveryByServiceGuardian } from "../../src/recoveryByServiceGuardian";
+import { getAccountInitData, getAppAccountMetadata } from "../../src/accountMetadata";
+
+const FACTORY = "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67";
+
+afterEach(() => {
+    restoreFetch();
+    jest.useRealTimers();
+});
+
+describe("account metadata", () => {
+    const guardian = new RecoveryByServiceGuardian(SERVICE, 11155111n);
+
+    it("signs the service's metadata statement", () => {
+        const message = new SiweMessage(guardian.updateAccountMetadataSiweStatementToSign(ACCOUNT));
+        expect(message.statement).toBe(
+            "I request to update the metadata stored for my account with Safe Recovery Service"
+        );
+        expect(message.chainId).toBe(11155111);
+    });
+
+    it("updates the metadata and returns it as stored", async () => {
+        const stored = { label: "Savings", _factory: FACTORY, _factoryData: "0x1688f0b9" };
+        const calls = mockFetch({ body: { metadata: stored } });
+        const metadata = await guardian.updateAccountMetadata(ACCOUNT, { label: "Savings" }, "siwe", "0xsig");
+        expect(calls[0].url).toBe(`${SERVICE}/v1/auth/metadata`);
+        expect(calls[0].body).toEqual({
+            account: ACCOUNT,
+            chainId: 11155111,
+            metadata: { label: "Savings" },
+            message: "siwe",
+            signature: "0xsig",
+        });
+        expect(metadata).toEqual(stored);
+    });
+
+    it("reads registrations with metadata, and {} from a service without it", async () => {
+        const registrations = [{ id: "reg1", channel: "email", target: "u***@example.com" }];
+        mockFetch({ body: { registrations, metadata: { label: "Savings" } } }, { body: { registrations } });
+        expect(await guardian.getRegistrationsWithMetadata(ACCOUNT, "siwe", "0xsig"))
+            .toEqual({ registrations, metadata: { label: "Savings" } });
+        expect(await guardian.getRegistrationsWithMetadata(ACCOUNT, "siwe", "0xsig"))
+            .toEqual({ registrations, metadata: {} });
+    });
+
+    it("keeps getRegistrations returning the list only", async () => {
+        const registrations = [{ id: "reg1", channel: "email", target: "u***@example.com" }];
+        mockFetch({ body: { registrations, metadata: {} } });
+        expect(await guardian.getRegistrations(ACCOUNT, "siwe", "0xsig")).toEqual(registrations);
+    });
+
+    it("splits the app's keys from the service's init data", () => {
+        const metadata = { label: "Spending", _factory: FACTORY, _factoryData: "0x1688f0b9" };
+        expect(getAppAccountMetadata(metadata)).toEqual({ label: "Spending" });
+        expect(getAccountInitData(metadata)).toEqual({ factory: FACTORY, factoryData: "0x1688f0b9" });
+        expect(getAccountInitData({ label: "Savings" })).toBeUndefined();
+        expect(getAccountInitData({ _factory: "nope", _factoryData: "0x" })).toBeUndefined();
+        expect(getAccountInitData({ _factory: FACTORY, _factoryData: "0x123" })).toBeUndefined();
+        expect(getAppAccountMetadata(undefined)).toEqual({});
+    });
+});
+
+describe("sponsored deployment", () => {
+    const guardian = new RecoveryByServiceGuardian(SERVICE, 11155111n);
+
+    it("asks for the deployment with the token", async () => {
+        const calls = mockFetch({ status: 202, body: { account: ACCOUNT, chainId: 11155111, status: "pending" } });
+        const deployment = await guardian.requestSponsoredDeployment(ACCOUNT, TOKEN);
+        expect(deployment.status).toBe("pending");
+        expect(calls[0].url).toBe(`${SERVICE}/v1/auth/accounts/deploy`);
+        expect(calls[0].body).toEqual({ account: ACCOUNT, chainId: 11155111, verifiedTargetToken: TOKEN });
+    });
+
+    it("throws a refusal with its details.reason", async () => {
+        mockFetch({
+            status: 409,
+            body: { code: 409, message: "No init data is stored for this account on this chain", details: { reason: "no-init-data" } },
+        });
+        const error = await guardian.requestSponsoredDeployment(ACCOUNT, TOKEN).catch((e) => e);
+        expect(error.code).toBe("HTTP_CONFLICT");
+        expect(error.reason).toBe("no-init-data");
+        expect(error.stringify()).not.toContain(TOKEN);
+    });
+
+    it("reads the deployment state, null when none was requested", async () => {
+        const state = {
+            account: ACCOUNT, chainId: 11155111, status: "failed", failureReason: "would-revert",
+            attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z",
+        };
+        const calls = mockFetch(
+            { body: state },
+            { status: 404, body: { code: 404, message: "No sponsored deployment was requested for this account on this chain" } },
+        );
+        expect(await guardian.getSponsoredDeployment(ACCOUNT)).toEqual(state);
+        expect(calls[0].method).toBe("GET");
+        expect(calls[0].query).toEqual({ account: ACCOUNT, chainId: "11155111" });
+        expect(await guardian.getSponsoredDeployment(ACCOUNT)).toBeNull();
+    });
+
+    it("waits until the deployment is no longer pending", async () => {
+        const pending = { account: ACCOUNT, chainId: 11155111, status: "pending", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" };
+        const deployed = { ...pending, status: "deployed", transactionHash: "0x" + "cd".repeat(32) };
+        const calls = mockFetch({ body: pending }, { body: pending }, { body: deployed });
+        const result = await guardian.waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 1, timeoutMs: 5000 });
+        expect(result).toEqual(deployed);
+        expect(calls).toHaveLength(3);
+    });
+
+    it("times out on a deployment that stays pending", async () => {
+        const pending = { account: ACCOUNT, chainId: 11155111, status: "pending", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" };
+        mockFetch(...Array.from({ length: 50 }, () => ({ body: pending })));
+        await expect(
+            guardian.waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 5, timeoutMs: 30 })
+        ).rejects.toMatchObject({ code: "TIMEOUT" });
+    });
+
+    it("fails the wait when no deployment was requested", async () => {
+        mockFetch({ status: 404, body: { code: 404, message: "No sponsored deployment was requested for this account on this chain" } });
+        await expect(guardian.waitForSponsoredDeployment(ACCOUNT)).rejects.toMatchObject({ code: "HTTP_NOT_FOUND" });
+    });
+});
