@@ -21,7 +21,7 @@ import {
     SafeAccountV0_3_0,
     SocialRecoveryModuleGracePeriodSelector,
 } from "abstractionkit";
-import { RecoveryByCustodialGuardian, RecoveryByGuardian, SafeRecoveryServiceSdkError } from "safe-recovery-service-sdk";
+import { RecoveryByServiceGuardian, RecoveryByGuardian, SafeRecoveryServiceSdkError } from "safe-recovery-service-sdk";
 import * as dotenv from 'dotenv';
 import * as readline from 'readline';
 
@@ -57,15 +57,20 @@ async function main() {
     console.log(`Safe Account:           ${safeAccountAddress}`);
     console.log(`New owner (target):     ${newOwnerAccount.address}\n`);
 
-    const custodialGuardianService = new RecoveryByCustodialGuardian(serviceUrl, chainId);
+    // The module Example 01 enabled and added the guardian on. Every step of the
+    // recovery is bound to it: the guardian signs that module's recovery hash.
+    const recoveryModuleAddress = SocialRecoveryModuleGracePeriodSelector.After3Minutes;
+
+    const guardianService = new RecoveryByServiceGuardian(serviceUrl, chainId);
 
     // Request a signature challenge from the Candide Guardian Service.
     // This identifies the new owners and threshold, and returns the registered
     // channels that must be verified before the guardian will sign.
-    const signatureRequest = await custodialGuardianService.requestCustodialGuardianSignatureChallenge(
+    const signatureRequest = await guardianService.requestGuardianSignatureChallenge(
         safeAccountAddress,
         [newOwnerAccount.address],
-        1 // new threshold
+        1, // new threshold
+        recoveryModuleAddress
     );
 
     console.log("Registered channels to verify:");
@@ -80,7 +85,7 @@ async function main() {
     for (const auth of signatureRequest.auths) {
         const recoveryOtpCode = await askQuestion(`\nOTP sent to ${auth.target} — enter code: `);
 
-        verificationResult = await custodialGuardianService.submitCustodialGuardianSignatureChallenge(
+        verificationResult = await guardianService.submitGuardianSignatureChallenge(
             signatureRequest.requestId,
             auth.challengeId,
             recoveryOtpCode
@@ -95,7 +100,7 @@ async function main() {
         }
     }
 
-    if (!verificationResult || !verificationResult.custodianGuardianAddress || !verificationResult.custodianGuardianSignature) {
+    if (!verificationResult || !verificationResult.guardianAddress || !verificationResult.guardianSignature) {
         console.log("Error: Failed to obtain valid guardian signature");
         rl.close();
         return;
@@ -105,12 +110,13 @@ async function main() {
     // on-chain using its signature. Status: PENDING → EXECUTED → FINALIZED
     console.log("\nExecuting recovery...");
 
-    const recoveryRequest = await custodialGuardianService.createAndExecuteRecoveryRequest(
+    const recoveryRequest = await guardianService.createAndExecuteRecoveryRequest(
         safeAccountAddress,
         [newOwnerAccount.address],
         1,
-        verificationResult.custodianGuardianAddress as string,
-        verificationResult.custodianGuardianSignature as string
+        verificationResult.guardianAddress,
+        verificationResult.guardianSignature,
+        recoveryModuleAddress
     );
 
     console.log(`Recovery executed. Status: ${recoveryRequest.status}`);
@@ -127,7 +133,7 @@ async function main() {
     const recoveryService = new RecoveryByGuardian(
         serviceUrl,
         chainId,
-        SocialRecoveryModuleGracePeriodSelector.After3Minutes
+        recoveryModuleAddress
     );
 
     const finalizationResult = await recoveryService.finalizeRecoveryRequest(recoveryRequest.id);
@@ -173,15 +179,20 @@ main()
 // ALTERNATIVE: Manual Guardian Recovery
 // =============================================================================
 //
-// If instead of Candide's custodial guardian you want to use your own guardian
+// If instead of (or next to) the Candide Guardian you want to use your own guardian
 // keys (EOA wallets you control), use the RecoveryByGuardian class directly:
 //
-//   const recoveryService = new RecoveryByGuardian(serviceUrl, chainId, gracePeriodSelector);
+//   const recoveryService = new RecoveryByGuardian(serviceUrl, chainId, moduleAddress);
+//
+// moduleAddress is the module the Safe enabled: a SocialRecoveryModuleGracePeriodSelector
+// (v0.1.0) or SocialRecoveryModuleV0_2_0GracePeriodSelector (v0.2.0) value.
 //
 // Typical flow:
-//   1. Collect EIP-712 guardian signatures off-chain:
-//        const eip712Data = await srm.getRecoveryRequestEip712Data(nodeUrl, chainId, safeAddress, newOwners, threshold);
-//        const sig = await guardianAccount.signTypedData({ primaryType: EXECUTE_RECOVERY_PRIMARY_TYPE, ...eip712Data });
+//   1. Collect guardian signatures off-chain, over the module's recovery hash:
+//        const hash = await recoveryService.getRecoveryHash(nodeUrl, safeAddress, newOwners, threshold);
+//        const sig = await guardianAccount.sign({ hash });
+//      (On v0.1.0 modules, abstractionkit's srm.getRecoveryRequestEip712Data + signTypedData
+//      gives the same signature; it builds the wrong EIP-712 domain for v0.2.0.)
 //   2. Submit the first guardian's signature to create the request:
 //        const request = await recoveryService.createRecoveryRequest(safeAddress, newOwners, threshold, guardian1.address, sig1);
 //        // Note the request.emoji — all other guardians should verify it matches via a secure channel
@@ -194,6 +205,7 @@ main()
 //   6. Verify on-chain:
 //        await smartAccount.getOwners(nodeUrl);
 //
-// Key methods: createRecoveryRequest(), submitGuardianSignatureForRecoveryRequest(),
+// Key methods: getRecoveryHash(), createRecoveryRequest(), submitGuardianSignatureForRecoveryRequest(),
 //              executeRecoveryRequest(), finalizeRecoveryRequest(),
-//              getRecoveryRequestsForLatestNonce(), getPendingRecoveryRequestsForLatestNonce()
+//              getRecoveryRequestsForLatestNonce(), getPendingRecoveryRequestsForLatestNonce(),
+//              listRecoveryRequests(), getRecoveryRequestById()
