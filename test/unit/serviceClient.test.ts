@@ -155,6 +155,27 @@ describe("credential transport", () => {
         ).resolves.toEqual([]);
     });
 
+    it("does not take the API key from https:// to an http:// redirect", async () => {
+        const urls: string[] = [];
+        globalThis.fetch = jest.fn(async (input: any, init: RequestInit = {}) => {
+            const url = String(input);
+            const downgrade = url.replace("https://", "http://");
+            urls.push(url);
+            if (url.startsWith("https://") && init.redirect !== "manual") {
+                // what fetch does when it follows: the next request goes to the Location, key included
+                urls.push(downgrade);
+                return new Response(JSON.stringify({ account: ACCOUNT, chainId: 1, status: "deployed" }), { status: 200 });
+            }
+            return new Response("", { status: 302, headers: { Location: downgrade } });
+        }) as unknown as typeof fetch;
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n, withKey);
+        const error = await guardian.getSponsoredDeployment(ACCOUNT).catch((e) => e);
+        expect(error.code).toBe("UNKNOWN_ERROR");
+        expect(error.errno).toBe(302);
+        expect(urls).toEqual([`${SERVICE}/${API_KEY}/v1/auth/accounts/deployment?account=${ACCOUNT}&chainId=1`]);
+        expect(error.stringify()).not.toContain(API_KEY);
+    });
+
     it("does not follow redirects with a secret", async () => {
         mockFetch({ status: 307, body: "" });
         const guardian = new RecoveryByServiceGuardian(SERVICE, 1n, withKey);
