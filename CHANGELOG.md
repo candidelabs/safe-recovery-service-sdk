@@ -34,7 +34,7 @@ JavaScript callers that read the old result fields get `undefined`, not an error
 
 **Errors.**
 
-- A response with an error HTTP status now always throws, also when its body has no `code` (it used to be returned as data). A body that is not JSON throws the `HTTP_*` code of its status.
+- A response with an error HTTP status now always throws, also when its body has no `code` (it used to be returned as data). A body that is not JSON throws the `HTTP_*` code of its status. `errno` and the `HTTP_*` code now come from the HTTP status, not the body's `code` (the service sends the same value); a 2xx response with an error body throws `UNKNOWN_ERROR`.
 - Error contexts no longer carry signatures, one-time codes, verified-target tokens, the `Authorization` header or the API key. `stringify()` now prints the whole `context` and the new `details` (it used to drop the context's fields).
 
 ### Added

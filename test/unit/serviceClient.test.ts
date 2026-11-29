@@ -339,11 +339,22 @@ describe("service errors", () => {
         expect(error.code).toBe("HTTP_SERVICE_UNAVAILABLE");
         expect(error.errno).toBe(503);
 
-        // a 2xx answer with an error body goes by its code
+        // a 200 with an error body is an error, but neither a 404 nor "no deployment was requested"
+        mockFetch({ body: { code: 404, message: "Not found" } });
+        const ok404 = await guardian.getSponsoredDeployment(ACCOUNT).catch((e) => e);
+        expect(ok404).toBeInstanceOf(SafeRecoveryServiceSdkError);
+        expect(ok404.code).toBe("UNKNOWN_ERROR");
+        expect(ok404.errno).toBe(200);
+        expect(ok404.message).toBe("Not found");
+
         mockFetch({ body: { code: 400, message: "Bad request" } });
-        const legacy = await getNetworkConfig(SERVICE, 1n).catch((e) => e);
-        expect(legacy.code).toBe("HTTP_BAD_REQUEST");
-        expect(legacy.errno).toBe(400);
+        const ok400 = await getNetworkConfig(SERVICE, 1n).catch((e) => e);
+        expect(ok400.code).toBe("UNKNOWN_ERROR");
+        expect(ok400.errno).toBe(200);
+
+        // only an HTTP 404 is "no deployment was requested"
+        mockFetch({ status: 404, body: { code: 404, message: "No sponsored deployment was requested for this account on this chain" } });
+        await expect(guardian.getSponsoredDeployment(ACCOUNT)).resolves.toBeNull();
     });
 
     it("treats a JSON error without a code by its HTTP status", async () => {

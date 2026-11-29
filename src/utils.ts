@@ -289,8 +289,9 @@ export async function sendHttpRequest(
             typeof response === "object" && response !== null && !Array.isArray(response) && "code" in response;
         if (isErrorBody || !fetchResult.ok) {
             const err = (isErrorBody ? response : {}) as { code?: unknown; message?: unknown; details?: unknown };
-            // the HTTP status, whatever the body says; a 2xx answer with an error body goes by its `code`
-            const errno = !fetchResult.ok || typeof err.code !== "number" ? fetchResult.status : err.code;
+            // always the HTTP status, whatever the body says (the service's `code` is the same):
+            // a 2xx answer with an error body is not one of its answers, and stays UNKNOWN_ERROR
+            const errno = fetchResult.status;
             const codeString = String(errno);
             const message = typeof err.message === "string"
                 ? err.message
