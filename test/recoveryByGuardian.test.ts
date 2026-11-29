@@ -8,6 +8,7 @@ import {
     SocialRecoveryModuleGracePeriodSelector,
 } from "abstractionkit";
 import { RecoveryByGuardianRequest, RecoveryByGuardian } from "../src/recoveryByGuardian";
+import { isAccountNotDeployedError } from "../src/errors";
 import { TypedDataDomain } from 'viem';
 require('dotenv').config()
 
@@ -93,15 +94,17 @@ beforeAll(async() => {
 
 describe('RecoveryByGuardian', () => {
     describe('createRecoveryRequest', () => {
-        it('should fail if account is not a safe', async () => {
-            
-            await expect(recoveryByGuardian.createRecoveryRequest(
+        it('should fail if account is not deployed', async () => {
+            // an address with no code is answered with details.reason "account-not-deployed"
+            const error = await recoveryByGuardian.createRecoveryRequest(
                 "0x0000000000000000000000000000000000000000",
                 [newOwnerPublicAddress],
                 1,
                 firstGuardianPublicAddress,
                 "0xff"
-            )).rejects.toThrow('Account address is not a safe smart contract account');
+            ).catch((e) => e);
+            expect(error.message).toContain('is not deployed on this network');
+            expect(isAccountNotDeployedError(error)).toBe(true);
         });
 
         it('should fail if wrong signature', async () => {

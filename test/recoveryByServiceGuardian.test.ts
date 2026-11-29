@@ -483,17 +483,15 @@ describe('RecoveryByServiceGuardian', () => {
         });
     });
 
-    describe('requestGuardianSignatureChallenge', () => { 
+    describe('requestGuardianSignatureChallenge', () => {
         it("should fail if the service's guardian is not added as a guardian", async ()=>{
-            expect(recoveryByServiceGuardian.requestGuardianSignatureChallenge(
+            // the Safe has the module enabled but no guardians on it yet: the service's module check answers
+            await expect(recoveryByServiceGuardian.requestGuardianSignatureChallenge(
                 smartAccount.accountAddress,
                 [newOwnerPublicAddress],
-                1
-            )).rejects.toThrow(
-                "This account has not set '" +
-                guardianAddress.toLowerCase() +
-                "' as a guardian"
-            );
+                1,
+                recoveryByGuardian.recoveryModuleAddress
+            )).rejects.toThrow("This account has no guardians on the");
         });
 
         it("should succeed if the service's guardian is added as a guardian", async ()=>{
@@ -535,7 +533,8 @@ describe('RecoveryByServiceGuardian', () => {
                 await recoveryByServiceGuardian.requestGuardianSignatureChallenge(
                     smartAccount.accountAddress,
                     [newOwnerPublicAddress],
-                    1
+                    1,
+                    recoveryByGuardian.recoveryModuleAddress
                 );
             await new Promise(resolve => setTimeout(resolve, 5*1000)); //5 seconds
 
@@ -592,7 +591,8 @@ describe('RecoveryByServiceGuardian', () => {
                     [newOwnerPublicAddress],
                     1,
                     recoveryGuardianAddress,
-                    recoveryGuardianSignature
+                    recoveryGuardianSignature,
+                    recoveryByGuardian.recoveryModuleAddress
                 );
             const oldOwners = await smartAccount.getOwners(nodeUrl);
             expect(oldOwners).toStrictEqual(
