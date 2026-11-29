@@ -155,32 +155,47 @@ describe("sponsored deployment", () => {
     });
 
     it("gives a later read only the time left, its body included", async () => {
-        const pending = { account: ACCOUNT, chainId: 11155111, status: "pending", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" };
-        const starts: number[] = [];
-        let abortedAt = 0;
-        globalThis.fetch = jest.fn(async (_input: any, init: RequestInit = {}) => {
-            starts.push(Date.now());
-            if (starts.length === 1) return new Response(JSON.stringify(pending), { status: 200 });
-            // the second read answers its headers, and its body only fails on the abort
-            const body = new ReadableStream({
-                start(controller) {
+        // the clock moves only when the test advances it, whatever the machine's load
+        jest.useFakeTimers();
+        try {
+            const pending = { account: ACCOUNT, chainId: 11155111, status: "pending", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" };
+            const t0 = Date.now();
+            const starts: number[] = [];
+            let abortedAt: number | undefined;
+            // an answer as fetch gives it: its headers, then its body through json()
+            const answer = (json: () => Promise<unknown>) =>
+                ({ ok: true, status: 200, statusText: "OK", type: "basic", json }) as unknown as Response;
+            globalThis.fetch = jest.fn(async (_input: any, init: RequestInit = {}) => {
+                starts.push(Date.now() - t0);
+                if (starts.length === 1) return answer(async () => pending);
+                // the second read answers its headers, and its body only fails on the abort
+                return answer(() => new Promise((_resolve, reject) => {
                     init.signal?.addEventListener("abort", () => {
-                        abortedAt = Date.now();
-                        controller.error(new Error("This operation was aborted"));
+                        abortedAt = Date.now() - t0;
+                        reject(new Error("This operation was aborted"));
                     });
-                },
-            });
-            return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
-        }) as unknown as typeof fetch;
-        const error = await guardian
-            .waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 100, timeoutMs: 200 })
-            .catch((e) => e);
-        expect(error.code).toBe("TIMEOUT");
-        expect(error.message).toBe("the sponsored deployment could not be read within 200 ms");
-        expect(starts).toHaveLength(2);
-        // aborted at the wait's deadline (about 100 ms after the second read), not 200 ms after it
-        expect(abortedAt).toBeGreaterThan(0);
-        expect(abortedAt - starts[1]).toBeLessThan(170);
+                }));
+            }) as unknown as typeof fetch;
+
+            const wait = guardian
+                .waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 100, timeoutMs: 200 })
+                .catch((e) => e);
+            // the first read answers pending at once, the second starts after the 100 ms poll interval
+            await jest.advanceTimersByTimeAsync(100);
+            expect(starts).toEqual([0, 100]);
+            await jest.advanceTimersByTimeAsync(99);
+            expect(abortedAt).toBeUndefined();
+            await jest.advanceTimersByTimeAsync(1);
+            const error = await wait;
+
+            // aborted at the wait's deadline, not 200 ms after the second read started
+            expect(abortedAt).toBe(200);
+            expect(error.code).toBe("TIMEOUT");
+            expect(error.message).toBe("the sponsored deployment could not be read within 200 ms");
+            expect(starts).toHaveLength(2);
+        } finally {
+            jest.useRealTimers();
+        }
     });
 
     it("reads without a deadline from getSponsoredDeployment", async () => {
