@@ -376,7 +376,9 @@ export class Alerts {
             message: siweMessage,
             signature: siweOwnerSignature,
             verifiedTargetToken,
-        }
+        },
+        "post",
+        { secret: true }
     )
     if (
         typeof response !== 'object' ||

@@ -116,6 +116,29 @@ describe("sponsored deployment", () => {
         ).rejects.toMatchObject({ code: "TIMEOUT" });
     });
 
+    it("bounds each read by the time left", async () => {
+        const signals: AbortSignal[] = [];
+        globalThis.fetch = jest.fn((_input: any, init: RequestInit = {}) => new Promise<Response>((_resolve, reject) => {
+            // a request that never answers until it is aborted
+            signals.push(init.signal as AbortSignal);
+            init.signal?.addEventListener("abort", () => reject(new Error("This operation was aborted")));
+        })) as unknown as typeof fetch;
+        const error = await guardian
+            .waitForSponsoredDeployment(ACCOUNT, { pollIntervalMs: 5, timeoutMs: 40 })
+            .catch((e) => e);
+        expect(error.code).toBe("TIMEOUT");
+        expect(error.message).toBe("the sponsored deployment could not be read within 40 ms");
+        expect(error.cause.code).toBe("TIMEOUT");
+        expect(signals).toHaveLength(1);
+        expect(signals[0].aborted).toBe(true);
+    });
+
+    it("reads without a deadline from getSponsoredDeployment", async () => {
+        mockFetch({ body: { account: ACCOUNT, chainId: 11155111, status: "deployed", attempts: 1, requestedAt: "2026-11-25T10:00:00.000Z" } });
+        await guardian.getSponsoredDeployment(ACCOUNT);
+        expect((globalThis.fetch as jest.Mock).mock.calls[0][1].signal).toBeUndefined();
+    });
+
     it("fails the wait when no deployment was requested", async () => {
         mockFetch({ status: 404, body: { code: 404, message: "No sponsored deployment was requested for this account on this chain" } });
         await expect(guardian.waitForSponsoredDeployment(ACCOUNT)).rejects.toMatchObject({ code: "HTTP_NOT_FOUND" });

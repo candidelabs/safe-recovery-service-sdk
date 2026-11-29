@@ -78,10 +78,10 @@ export type ServiceOptions = {
      */
     authentication?: ServiceAuthentication;
     /**
-     * Send `authentication` to an `http://` service endpoint on a host other than
-     * loopback, e.g. a service on a private network or behind a VPN that you
-     * trust to protect it. Anyone on the path can read and replay the secret.
-     * Off by default.
+     * Send `authentication` and verified-target tokens to an `http://` service
+     * endpoint on a host other than loopback, e.g. a service on a private network
+     * or behind a VPN that you trust to protect it. Anyone on the path can read
+     * and replay these secrets. Off by default.
      */
     allowInsecureTransport?: boolean;
 };
@@ -105,6 +105,10 @@ type RequestDescription = {
     displayUrl?: string;
     /** Strings replaced by `[redacted]` in the messages of the errors kept as causes (the credentials). */
     secrets?: string[];
+    /** Whether to follow redirects (default true). A request that carries a secret does not. */
+    followRedirects?: boolean;
+    /** Aborts the request, with a TIMEOUT error, when it has not answered in time. */
+    timeoutMs?: number;
 };
 
 function redactSecrets(text: string, secrets: string[]): string {
@@ -186,7 +190,7 @@ export async function sendHttpRequest(
             method: "POST",
             headers,
             body: rawBody,
-            redirect: "follow",
+            redirect: description.followRedirects === false ? "manual" : "follow",
         };
     }else{
         // optional parameters left out are not sent (URLSearchParams would send "undefined")
@@ -200,7 +204,7 @@ export async function sendHttpRequest(
         requestOptions = {
             method: "GET",
             headers,
-            redirect: "follow",
+            redirect: description.followRedirects === false ? "manual" : "follow",
         };
     }
 
@@ -209,61 +213,109 @@ export async function sendHttpRequest(
         requestOptions: redactedRequestOptions(requestOptions),
     });
 
-    let fetchResult: Response;
-    try{
-        fetchResult = await fetch(params, requestOptions);
-    }catch(err){
-        // a transport error may quote the URL, and with it the API key
-        const error = redactedError(ensureError(err), secrets);
-        throw new SafeRecoveryServiceSdkError(
-            "UNKNOWN_ERROR",
-            error.message,
-            {
-                cause: error,
-                context: errorContext(),
-            }
-        );
-    }
-    try{
-        response = await fetchResult.json();
-    }catch(err){
-        // not JSON (e.g. a proxy's error page, which may quote the path): answered by the HTTP status
-        const error = redactedError(ensureError(err), secrets);
-        const statusCode = String(fetchResult.status);
-        throw new SafeRecoveryServiceSdkError(
-            !fetchResult.ok && statusCode in HttpErrorCodeDict ? HttpErrorCodeDict[statusCode] : "UNKNOWN_ERROR",
-            fetchResult.ok ? error.message : `HTTP ${fetchResult.status} ${fetchResult.statusText}`.trim(),
-            {
-                cause: error,
-                errno: fetchResult.ok ? undefined : fetchResult.status,
-                context: errorContext(),
-            }
-        );
-    }
+    // a deadline aborts the request, its body included
+    const timeoutMs = description.timeoutMs;
+    const controller = timeoutMs !== undefined ? new AbortController() : undefined;
+    const timer = controller !== undefined ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    const timedOut = () => new SafeRecoveryServiceSdkError(
+        "TIMEOUT",
+        `${displayUrl} did not answer within ${timeoutMs} ms`,
+        { context: errorContext() },
+    );
 
-    const isErrorBody =
-        typeof response === "object" && response !== null && !Array.isArray(response) && "code" in response;
-	if (isErrorBody || !fetchResult.ok) {
-        const err = (isErrorBody ? response : {}) as { code?: unknown; message?: unknown; details?: unknown };
-		const errno = typeof err.code === "number" ? err.code : fetchResult.status;
-		const codeString = String(errno);
-        const message = typeof err.message === "string"
-            ? err.message
-            : `HTTP ${fetchResult.status} ${fetchResult.statusText}`.trim();
+    try {
+        let fetchResult: Response;
+        try{
+            fetchResult = await fetch(
+                params,
+                controller !== undefined ? { ...requestOptions, signal: controller.signal } : requestOptions,
+            );
+        }catch(err){
+            if (controller?.signal.aborted) throw timedOut();
+            // a transport error may quote the URL, and with it the API key
+            const error = redactedError(ensureError(err), secrets);
+            throw new SafeRecoveryServiceSdkError(
+                "UNKNOWN_ERROR",
+                error.message,
+                {
+                    cause: error,
+                    context: errorContext(),
+                }
+            );
+        }
 
-		throw new SafeRecoveryServiceSdkError(
-            codeString in HttpErrorCodeDict ? HttpErrorCodeDict[codeString] : "UNKNOWN_ERROR",
-            message,
-            {
-                errno,
-                context: errorContext(),
-                details: toDetails(err.details),
-            },
-        );
-	} else {
-		return response;
-	}
+        // a redirect not followed (a request that carries a secret): `opaqueredirect` in browsers
+        if (
+            requestOptions.redirect === "manual" &&
+            (fetchResult.type === "opaqueredirect" || (fetchResult.status >= 300 && fetchResult.status < 400))
+        ) {
+            const status = fetchResult.status > 0 ? ` (HTTP ${fetchResult.status})` : "";
+            throw new SafeRecoveryServiceSdkError(
+                "UNKNOWN_ERROR",
+                `${displayUrl} answered with a redirect${status}, which a request that carries a secret does not follow`,
+                {
+                    errno: fetchResult.status > 0 ? fetchResult.status : undefined,
+                    context: errorContext(),
+                }
+            );
+        }
+
+        try{
+            response = await fetchResult.json();
+        }catch{
+            if (controller?.signal.aborted) throw timedOut();
+            // not JSON (e.g. a proxy's error page): answered by the HTTP status. The parser's
+            // error quotes the body, which may echo a code or the path, so it is not kept.
+            const statusCode = String(fetchResult.status);
+            throw new SafeRecoveryServiceSdkError(
+                !fetchResult.ok && statusCode in HttpErrorCodeDict ? HttpErrorCodeDict[statusCode] : "UNKNOWN_ERROR",
+                fetchResult.ok
+                    ? `${displayUrl} answered a body that is not JSON`
+                    : `HTTP ${fetchResult.status} ${fetchResult.statusText}`.trim(),
+                {
+                    errno: fetchResult.ok ? undefined : fetchResult.status,
+                    context: errorContext(),
+                }
+            );
+        }
+
+        const isErrorBody =
+            typeof response === "object" && response !== null && !Array.isArray(response) && "code" in response;
+        if (isErrorBody || !fetchResult.ok) {
+            const err = (isErrorBody ? response : {}) as { code?: unknown; message?: unknown; details?: unknown };
+            const errno = typeof err.code === "number" ? err.code : fetchResult.status;
+            const codeString = String(errno);
+            const message = typeof err.message === "string"
+                ? err.message
+                : `HTTP ${fetchResult.status} ${fetchResult.statusText}`.trim();
+
+            throw new SafeRecoveryServiceSdkError(
+                codeString in HttpErrorCodeDict ? HttpErrorCodeDict[codeString] : "UNKNOWN_ERROR",
+                message,
+                {
+                    errno,
+                    context: errorContext(),
+                    details: toDetails(err.details),
+                },
+            );
+        }
+        return response;
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
 }
+
+/** Options of one request of a `ServiceClient`. */
+export type ServiceRequestOptions = {
+    /**
+     * The request or its answer carries a verified-target token. Like the
+     * credentials, it is sent only over a secure transport, and never follows a
+     * redirect.
+     */
+    secret?: boolean;
+    /** Aborts the request, with a TIMEOUT error, when it has not answered in time. */
+    timeoutMs?: number;
+};
 
 /**
  * Builds the URLs and headers of requests to one service, with its
@@ -274,6 +326,8 @@ export class ServiceClient {
     private readonly base: string;
     private readonly apiKey?: string;
     private readonly bearerToken?: string;
+    /** Why secrets may not be sent to this endpoint, if they may not. */
+    private readonly transportRefusal?: TransportRefusal;
 
     constructor(serviceEndpoint: string, options: ServiceOptions = {}) {
         this.serviceEndpoint = serviceEndpoint;
@@ -297,8 +351,9 @@ export class ServiceClient {
                 "authentication.bearerToken must be a non-empty string",
             );
         }
-        if (apiKey !== undefined || bearerToken !== undefined) {
-            assertCredentialTransport(serviceEndpoint, options.allowInsecureTransport === true);
+        this.transportRefusal = transportRefusal(serviceEndpoint, options.allowInsecureTransport === true);
+        if ((apiKey !== undefined || bearerToken !== undefined) && this.transportRefusal !== undefined) {
+            throw transportError("authentication", this.transportRefusal);
         }
         this.apiKey = apiKey;
         this.bearerToken = bearerToken;
@@ -323,10 +378,27 @@ export class ServiceClient {
         };
     }
 
-    request(path: string, body: JsonRpcParam, method: "post" | "get" = "post"): Promise<JsonRpcResult> {
+    /**
+     * Sends a request to a service path. A request that carries a secret (the
+     * credentials, or a verified-target token with `options.secret`) is sent
+     * only over a secure transport, and does not follow redirects, which could
+     * take the secret to another URL.
+     */
+    async request(
+        path: string,
+        body: JsonRpcParam,
+        method: "post" | "get" = "post",
+        options: ServiceRequestOptions = {},
+    ): Promise<JsonRpcResult> {
+        if (options.secret === true && this.transportRefusal !== undefined) {
+            throw transportError("a verified-target token", this.transportRefusal);
+        }
+        const carriesSecret = options.secret === true || this.apiKey !== undefined || this.bearerToken !== undefined;
         return sendHttpRequest(this.url(path), body, method, this.headers(), {
             displayUrl: this.displayUrl(path),
             secrets: this.secrets(),
+            followRedirects: !carriesSecret,
+            timeoutMs: options.timeoutMs,
         });
     }
 
@@ -347,30 +419,33 @@ function isLoopbackHost(hostname: string): boolean {
         /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
-const ENDPOINT_NOT_A_URL = "the service endpoint must be an absolute http(s) URL when authentication is set";
+type TransportRefusal = "not-a-url" | "insecure";
 
 /**
- * Refuses to send credentials where they would travel in cleartext: the
- * endpoint must be an absolute `https://` URL, or `http://` on a loopback host
- * (local development, an SSH tunnel), unless the caller allows insecure
- * transport. The messages never quote the endpoint, which may carry userinfo.
+ * Why secrets may not be sent to an endpoint, if they may not: it must be an
+ * absolute `https://` URL, or `http://` on a loopback host (local development,
+ * an SSH tunnel), unless the caller allows insecure transport.
  */
-function assertCredentialTransport(serviceEndpoint: string, allowInsecureTransport: boolean): void {
+function transportRefusal(serviceEndpoint: string, allowInsecureTransport: boolean): TransportRefusal | undefined {
     let url: URL;
     try {
         url = new URL(serviceEndpoint);
     } catch {
-        throw new SafeRecoveryServiceSdkError("BAD_DATA", ENDPOINT_NOT_A_URL);
+        return "not-a-url";
     }
-    if (url.protocol === "https:") return;
-    if (url.protocol !== "http:") {
-        throw new SafeRecoveryServiceSdkError("BAD_DATA", ENDPOINT_NOT_A_URL);
-    }
-    if (isLoopbackHost(url.hostname) || allowInsecureTransport) return;
-    throw new SafeRecoveryServiceSdkError(
+    if (url.protocol === "https:") return undefined;
+    if (url.protocol !== "http:") return "not-a-url";
+    return isLoopbackHost(url.hostname) || allowInsecureTransport ? undefined : "insecure";
+}
+
+/** The error of a secret refused by `transportRefusal`. It never quotes the endpoint, which may carry userinfo. */
+function transportError(secret: string, refusal: TransportRefusal): SafeRecoveryServiceSdkError {
+    return new SafeRecoveryServiceSdkError(
         "BAD_DATA",
-        "authentication is sent only to an https:// service endpoint, or http:// on localhost: " +
-            "set allowInsecureTransport to send it over http:// on a network you trust",
+        refusal === "not-a-url"
+            ? `the service endpoint must be an absolute http(s) URL to send ${secret}`
+            : `${secret} is sent only to an https:// service endpoint, or http:// on localhost: ` +
+                "set allowInsecureTransport to send it over http:// on a network you trust",
     );
 }
 

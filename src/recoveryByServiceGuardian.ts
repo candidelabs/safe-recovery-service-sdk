@@ -514,7 +514,9 @@ export class RecoveryByServiceGuardian {
             signature: eip1271SiweContractSignature,
             verifiedTargetToken,
             ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
-        }
+        },
+        "post",
+        { secret: true }
     );
 
     if (
@@ -901,7 +903,9 @@ export class RecoveryByServiceGuardian {
             account: accountAddress,
             chainId: parseInt(this.chainId.toString()),
             verifiedTargetToken,
-        }
+        },
+        "post",
+        { secret: true }
     );
     if (!isSponsoredDeployment(response)) {
         throw new SafeRecoveryServiceSdkError(
@@ -927,6 +931,13 @@ export class RecoveryByServiceGuardian {
   async getSponsoredDeployment(
       accountAddress: string
   ): Promise<SponsoredDeploymentState | null> {
+    return this.readSponsoredDeployment(accountAddress);
+  }
+
+  private async readSponsoredDeployment(
+      accountAddress: string,
+      timeoutMs?: number
+  ): Promise<SponsoredDeploymentState | null> {
     const path = "/v1/auth/accounts/deployment";
     let response;
     try {
@@ -936,7 +947,8 @@ export class RecoveryByServiceGuardian {
                 account: accountAddress,
                 chainId: parseInt(this.chainId.toString()),
             },
-            "get"
+            "get",
+            { timeoutMs }
         );
     } catch (err) {
         if (err instanceof SafeRecoveryServiceSdkError && err.code === "HTTP_NOT_FOUND") {
@@ -966,8 +978,8 @@ export class RecoveryByServiceGuardian {
    * @param options.timeoutMs - How long to wait (default 10 minutes).
    * @param options.pollIntervalMs - The time between two reads (default 5 seconds).
    * @returns The deployment, `deployed` or `failed` (with its `failureReason`).
-   * @throws {SafeRecoveryServiceSdkError} TIMEOUT when it is still pending after `timeoutMs`,
-   *   HTTP_NOT_FOUND when no deployment was requested.
+   * @throws {SafeRecoveryServiceSdkError} TIMEOUT when it is still pending after `timeoutMs`, or
+   *   a read has not answered by then; HTTP_NOT_FOUND when no deployment was requested.
    */
   async waitForSponsoredDeployment(
       accountAddress: string,
@@ -977,7 +989,26 @@ export class RecoveryByServiceGuardian {
     const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_DEPLOYMENT_POLL_INTERVAL_MS;
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-        const deployment = await this.getSponsoredDeployment(accountAddress);
+        let deployment: SponsoredDeploymentState | null;
+        try {
+            // each read is bounded by the time left, so a stalled request cannot outlast the wait
+            deployment = await this.readSponsoredDeployment(accountAddress, Math.max(deadline - Date.now(), 1));
+        } catch (err) {
+            if (err instanceof SafeRecoveryServiceSdkError && err.code === "TIMEOUT") {
+                throw new SafeRecoveryServiceSdkError(
+                    "TIMEOUT",
+                    `the sponsored deployment could not be read within ${timeoutMs} ms`,
+                    {
+                        cause: err,
+                        context:{
+                            account: accountAddress,
+                            chainId: parseInt(this.chainId.toString()),
+                        }
+                    }
+                );
+            }
+            throw err;
+        }
         if (deployment === null) {
             throw new SafeRecoveryServiceSdkError(
                 "HTTP_NOT_FOUND",

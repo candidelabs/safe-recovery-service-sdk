@@ -124,6 +124,56 @@ describe("credential transport", () => {
         }
     });
 
+    it("sends a verified-target token only over https://, or http:// on loopback", async () => {
+        const insecure = new TargetVerification("http://recovery.example");
+        const calls = mockFetch();
+        for (const attempt of [
+            () => insecure.lookupAccounts(TOKEN),
+            () => insecure.submitVerification("c1", "123456"),
+            () => new RecoveryByServiceGuardian("http://recovery.example", 1n).requestSponsoredDeployment(ACCOUNT, TOKEN),
+            () => new RecoveryByServiceGuardian("http://recovery.example", 1n)
+                .createRegistrationToRecoveryWithVerifiedTarget(ACCOUNT, "email", "user@example.com", "siwe", "0xsig", TOKEN),
+            () => new Alerts("http://recovery.example", 1n)
+                .createSubscriptionWithVerifiedTarget(ACCOUNT, ACCOUNT, "email", "user@example.com", "siwe", "0xsig", TOKEN),
+        ]) {
+            const error = await attempt().then(() => undefined, (e) => e);
+            expect(error).toBeInstanceOf(SafeRecoveryServiceSdkError);
+            expect(error.code).toBe("BAD_DATA");
+            expect(error.message).toContain("verified-target token is sent only to an https://");
+            expect(error.stringify()).not.toContain(TOKEN);
+        }
+        expect(calls).toHaveLength(0);
+
+        // requests without a token, loopback, and the explicit opt-in still go out
+        mockFetch({ body: { challengeId: "c1" } });
+        await expect(insecure.requestVerification("email", "user@example.com")).resolves.toBe("c1");
+        mockFetch({ body: { accounts: [] } });
+        await expect(new TargetVerification("http://localhost:3004").lookupAccounts(TOKEN)).resolves.toEqual([]);
+        mockFetch({ body: { accounts: [] } });
+        await expect(
+            new TargetVerification("http://recovery.internal", { allowInsecureTransport: true }).lookupAccounts(TOKEN)
+        ).resolves.toEqual([]);
+    });
+
+    it("does not follow redirects with a secret", async () => {
+        mockFetch({ status: 307, body: "" });
+        const guardian = new RecoveryByServiceGuardian(SERVICE, 1n, withKey);
+        const error = await guardian.getSponsoredDeployment(ACCOUNT).catch((e) => e);
+        expect(error.code).toBe("UNKNOWN_ERROR");
+        expect(error.errno).toBe(307);
+        expect(error.message).toContain("redirect");
+        expect((globalThis.fetch as jest.Mock).mock.calls[0][1].redirect).toBe("manual");
+
+        mockFetch({ body: { accounts: [] } });
+        await new TargetVerification(SERVICE).lookupAccounts(TOKEN);
+        expect((globalThis.fetch as jest.Mock).mock.calls[0][1].redirect).toBe("manual");
+
+        // an open service, without a token: redirects are followed
+        mockFetch({ body: { challengeId: "c1" } });
+        await new TargetVerification(SERVICE).requestVerification("email", "user@example.com");
+        expect((globalThis.fetch as jest.Mock).mock.calls[0][1].redirect).toBe("follow");
+    });
+
     it("redacts the credentials from transport errors", async () => {
         globalThis.fetch = jest.fn(async (input: any) => {
             const url = String(input);
@@ -228,6 +278,15 @@ describe("service errors", () => {
         const error = await getNetworkConfig(SERVICE, 1n).catch((e) => e);
         expect(error.code).toBe("HTTP_BAD_GATEWAY");
         expect(error.errno).toBe(502);
+    });
+
+    it("keeps the body out of the error of a 2xx answer that is not JSON", async () => {
+        mockFetch({ body: "challenge 123456 accepted" });
+        const error = await new TargetVerification(SERVICE).submitVerification("c1", "123456").catch((e) => e);
+        expect(error.code).toBe("UNKNOWN_ERROR");
+        expect(error.message).toBe(`${SERVICE}/v1/auth/verification/submit answered a body that is not JSON`);
+        expect(error.cause).toBeUndefined();
+        expect(error.stringify()).not.toContain("123456");
     });
 
     it("treats a JSON error without a code by its HTTP status", async () => {

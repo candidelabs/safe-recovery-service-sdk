@@ -114,7 +114,8 @@ export class TargetVerification {
      */
     async submitVerification(challengeId: string, otpChallenge: string): Promise<VerifiedTarget> {
         const path = "/v1/auth/verification/submit";
-        const response = await this.client.request(path, { challengeId, challenge: otpChallenge });
+        // the answer carries the token
+        const response = await this.client.request(path, { challengeId, challenge: otpChallenge }, "post", { secret: true });
         if (
             typeof response !== "object" || response === null || Array.isArray(response) ||
             typeof response["verifiedTargetToken"] !== "string" ||
@@ -142,7 +143,7 @@ export class TargetVerification {
     async lookupAccounts(verifiedTargetToken: string): Promise<RegisteredAccount[]> {
         assertVerifiedTargetToken(verifiedTargetToken);
         const path = "/v1/auth/accounts";
-        const response = await this.client.request(path, { verifiedTargetToken });
+        const response = await this.client.request(path, { verifiedTargetToken }, "post", { secret: true });
         const accounts =
             typeof response === "object" && response !== null && !Array.isArray(response)
                 ? response["accounts"]
