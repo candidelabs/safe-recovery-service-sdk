@@ -16,7 +16,7 @@
   "dependencies": {
     "abstractionkit": "^0.3.7",
     "dotenv": "^16.4.5",
-    "safe-recovery-service-sdk": "0.0.4",
+    "safe-recovery-service-sdk": "1.0.0",
     "viem": "^2.33.2"
   },
   "devDependencies": {

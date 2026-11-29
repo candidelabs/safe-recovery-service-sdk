@@ -49,17 +49,37 @@ export type Jsonable =
 	| { readonly [key: string]: Jsonable }
 	| { toJSON(): Jsonable };
 
+/**
+ * The machine-readable part of a service error, next to its `code` and `message`.
+ * Errors a client is expected to act on carry it, always with a `reason`: the
+ * refusals of the sponsored deployment (`requestSponsoredDeployment`) and the
+ * `account-not-deployed` error of `createRecoveryRequest` and
+ * `requestGuardianSignatureChallenge`. Tell errors apart by
+ * `details.reason`, not by the message.
+ */
+export type SafeRecoveryServiceErrorDetails = {
+	reason?: string;
+	[key: string]: Jsonable;
+};
+
 export class SafeRecoveryServiceSdkError extends Error {
 	public readonly code: BasicErrorCode;
 	public readonly context?: Jsonable;
 	public readonly errno?: number;
+	/** The service's `details` object, when the error response carried one. */
+	public readonly details?: SafeRecoveryServiceErrorDetails;
 
 	constructor(
 		code: BasicErrorCode,
 		message: string,
-		options: { cause?: Error; errno?: number; context?: Jsonable } = {},
+		options: {
+			cause?: Error;
+			errno?: number;
+			context?: Jsonable;
+			details?: SafeRecoveryServiceErrorDetails;
+		} = {},
 	) {
-		const { cause, errno, context } = options;
+		const { cause, errno, context, details } = options;
 
 		super(message, { cause });
 		this.name = this.constructor.name;
@@ -67,20 +87,59 @@ export class SafeRecoveryServiceSdkError extends Error {
 		this.code = code;
 		this.errno = errno;
 		this.context = context;
+		this.details = details;
+	}
+
+	/** `details.reason` of the service error, if any (e.g. `"account-not-deployed"`). */
+	get reason(): string | undefined {
+		return typeof this.details?.reason === "string" ? this.details.reason : undefined;
 	}
 
 	//get a string representation of SafeRecoveryServiceSdk
 	//Usefull with React Native, as Error "cause" is not shown in the error trace
 	stringify(): string {
-		return JSON.stringify(this, [
-			"name",
-			"code",
-			"message",
-			"cause",
-			"errno",
-			"context",
-		]);
+		return JSON.stringify(
+			{
+				name: this.name,
+				code: this.code,
+				message: this.message,
+				cause: this.cause,
+				errno: this.errno,
+				context: this.context,
+				details: this.details,
+			},
+			(_key, value) => {
+				if (typeof value === "bigint") return "0x" + value.toString(16);
+				if (value instanceof Error) {
+					// an Error's own fields are not enumerable: list them, and follow its cause
+					const code = (value as { code?: unknown }).code;
+					return {
+						name: value.name,
+						...(code !== undefined ? { code } : {}),
+						message: value.message,
+						...(value.cause !== undefined ? { cause: value.cause } : {}),
+					};
+				}
+				return value;
+			},
+		);
 	}
+}
+
+/** `details.reason` of the error `createRecoveryRequest` and `requestGuardianSignatureChallenge` answer for an account with no code. */
+export const ACCOUNT_NOT_DEPLOYED_REASON = "account-not-deployed";
+
+/**
+ * Whether an error says the account is not deployed on the network (it has no
+ * code). Then `error.details.sponsoredDeployment` tells whether the service can
+ * deploy it (`RecoveryByServiceGuardian.requestSponsoredDeployment`).
+ */
+export function isAccountNotDeployedError(
+	error: unknown,
+): error is SafeRecoveryServiceSdkError & {
+	details: SafeRecoveryServiceErrorDetails & { reason: "account-not-deployed"; sponsoredDeployment?: boolean };
+} {
+	return error instanceof SafeRecoveryServiceSdkError && error.reason === ACCOUNT_NOT_DEPLOYED_REASON;
 }
 
 export function ensureError(value: unknown): Error {

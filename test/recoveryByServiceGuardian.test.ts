@@ -7,7 +7,7 @@ import {
     SocialRecoveryModule,
     SocialRecoveryModuleGracePeriodSelector,
 } from "abstractionkit";
-import { RecoveryByCustodialGuardian } from "../src/recoveryByCustodialGuardian";
+import { RecoveryByServiceGuardian } from "../src/recoveryByServiceGuardian";
 import { TypedDataDomain } from 'viem';
 import { RecoveryByGuardian } from '../src/recoveryByGuardian';
 require('dotenv').config()
@@ -44,7 +44,7 @@ let smartAccount = SafeAccount.initializeNewAccount(
     {threshold:2}
 )
 const srm = new SocialRecoveryModule(recoveryByGuardian.recoveryModuleAddress)
-const recoveryByCustodialGuardian = new RecoveryByCustodialGuardian(
+const recoveryByServiceGuardian = new RecoveryByServiceGuardian(
     serviceUrl, chainId)
 
 beforeAll(async() => {
@@ -88,14 +88,14 @@ let registrationId: string;
 let guardianAddress: string;
 let requestId: string;
 let submitChallengeId: string;
-let custodianGuardianAddress: string;
-let custodianGuardianSignature: string;
+let recoveryGuardianAddress: string;
+let recoveryGuardianSignature: string;
 
-describe('RecoveryByCustodialGuardian', () => {
+describe('RecoveryByServiceGuardian', () => {
     describe('createRegistrationToEmailRecovery', () => { 
         it('getSubscriptions should return an empty array if there is no subscriptions', async ()=>{
             const siweMessage =
-                recoveryByCustodialGuardian.getRegistrationsSiweStatementToSign(
+                recoveryByServiceGuardian.getRegistrationsSiweStatementToSign(
                     smartAccount.accountAddress
                 )
             const safeTypedData = getSafeMessageEip712Data(
@@ -127,7 +127,7 @@ describe('RecoveryByCustodialGuardian', () => {
                     {signer: secondOwnerPublicAddress, signature: owner2signature},
                 ]
             )
-            expect(recoveryByCustodialGuardian.getRegistrations(
+            expect(recoveryByServiceGuardian.getRegistrations(
                 smartAccount.accountAddress,
                 siweMessage,
                 signature
@@ -136,7 +136,7 @@ describe('RecoveryByCustodialGuardian', () => {
 
         it('should fail if only one owner signed', async () => {
             const siweMessage =
-                recoveryByCustodialGuardian.createRegistrationToEmailRecoverySiweStatementToSign(
+                recoveryByServiceGuardian.createRegistrationToEmailRecoverySiweStatementToSign(
                     smartAccount.accountAddress,
                     email
                 )
@@ -159,7 +159,7 @@ describe('RecoveryByCustodialGuardian', () => {
                     {signer: firstOwnerPublicAddress, signature: owner1signature},
                 ]
             )
-            expect(recoveryByCustodialGuardian.createRegistrationToEmailRecovery(
+            expect(recoveryByServiceGuardian.createRegistrationToEmailRecovery(
                 smartAccount.accountAddress,
                 email,
                 siweMessage,
@@ -169,7 +169,7 @@ describe('RecoveryByCustodialGuardian', () => {
 
         it('should succeed if correct signature', async () => {
             const siweMessage =
-                recoveryByCustodialGuardian.createRegistrationToEmailRecoverySiweStatementToSign(
+                recoveryByServiceGuardian.createRegistrationToEmailRecoverySiweStatementToSign(
                     smartAccount.accountAddress,
                     email
                 )
@@ -203,7 +203,7 @@ describe('RecoveryByCustodialGuardian', () => {
                 ]
             )
             registrationChallengeId =
-                await recoveryByCustodialGuardian.createRegistrationToEmailRecovery(
+                await recoveryByServiceGuardian.createRegistrationToEmailRecovery(
                     smartAccount.accountAddress,
                     email,
                     siweMessage,
@@ -214,19 +214,19 @@ describe('RecoveryByCustodialGuardian', () => {
 
     describe('submitRegistrationChallenge', () => { 
         it('should fail to activate if invalid subscriptionId', async ()=>{
-            expect(recoveryByCustodialGuardian.submitRegistrationChallenge(
+            expect(recoveryByServiceGuardian.submitRegistrationChallenge(
                 "challengeid", "wrongotp"
             )).rejects.toThrow("challengeId not found");
         });
 
         it('should fail to activate if invalid otp', async ()=>{
-            expect(recoveryByCustodialGuardian.submitRegistrationChallenge(
+            expect(recoveryByServiceGuardian.submitRegistrationChallenge(
                 registrationChallengeId, "wrongotp"
             )).rejects.toThrow("Invalid challenge");
         });
 
-        it('requestCustodialGuardianSignatureChallenge should fail if no registration ', async ()=>{
-            expect(recoveryByCustodialGuardian.requestCustodialGuardianSignatureChallenge(
+        it('requestGuardianSignatureChallenge should fail if no registration ', async ()=>{
+            expect(recoveryByServiceGuardian.requestGuardianSignatureChallenge(
                 smartAccount.accountAddress,
                 [newOwnerPublicAddress],
                 1
@@ -246,7 +246,7 @@ describe('RecoveryByCustodialGuardian', () => {
             const otp = otpRes[0]
 
             const registrationResult =
-                await recoveryByCustodialGuardian.submitRegistrationChallenge(
+                await recoveryByServiceGuardian.submitRegistrationChallenge(
                     registrationChallengeId, otp
                 );
             registrationId = registrationResult.registrationId;
@@ -255,7 +255,7 @@ describe('RecoveryByCustodialGuardian', () => {
 
         it('getRegistrations should return an array with registrations', async ()=>{
             const siweMessage =
-                recoveryByCustodialGuardian.getRegistrationsSiweStatementToSign(
+                recoveryByServiceGuardian.getRegistrationsSiweStatementToSign(
                     smartAccount.accountAddress
                 )
             const safeTypedData = getSafeMessageEip712Data(
@@ -287,7 +287,7 @@ describe('RecoveryByCustodialGuardian', () => {
                     {signer: secondOwnerPublicAddress, signature: owner2signature},
                 ]
             )
-            const registrations = await recoveryByCustodialGuardian.getRegistrations(
+            const registrations = await recoveryByServiceGuardian.getRegistrations(
                 smartAccount.accountAddress,
                 siweMessage,
                 signature
@@ -301,7 +301,7 @@ describe('RecoveryByCustodialGuardian', () => {
     describe('deleteRegistration', () => { 
         it('should fail if only one owner signed', async () => {
             const siweMessage =
-                recoveryByCustodialGuardian.deleteRegistrationSiweStatementToSign(
+                recoveryByServiceGuardian.deleteRegistrationSiweStatementToSign(
                     smartAccount.accountAddress,
                     registrationId
                 )
@@ -324,7 +324,7 @@ describe('RecoveryByCustodialGuardian', () => {
                     {signer: firstOwnerPublicAddress, signature: owner1signature},
                 ]
             )
-            expect(recoveryByCustodialGuardian.deleteRegistration(
+            expect(recoveryByServiceGuardian.deleteRegistration(
                 registrationId,
                 siweMessage,
                 signature
@@ -333,7 +333,7 @@ describe('RecoveryByCustodialGuardian', () => {
 
         it('should succeed if correct signature', async () => {
             const siweMessage =
-                recoveryByCustodialGuardian.deleteRegistrationSiweStatementToSign(
+                recoveryByServiceGuardian.deleteRegistrationSiweStatementToSign(
                     smartAccount.accountAddress,
                     registrationId
                 )
@@ -366,7 +366,7 @@ describe('RecoveryByCustodialGuardian', () => {
                     {signer: secondOwnerPublicAddress, signature: owner2signature},
                 ]
             )
-            expect(recoveryByCustodialGuardian.deleteRegistration(
+            expect(recoveryByServiceGuardian.deleteRegistration(
                     registrationId,
                     siweMessage,
                     signature
@@ -377,7 +377,7 @@ describe('RecoveryByCustodialGuardian', () => {
             await new Promise(resolve => setTimeout(resolve, 5*1000)); //5 seconds
 
             const siweMessage =
-                recoveryByCustodialGuardian.getRegistrationsSiweStatementToSign(
+                recoveryByServiceGuardian.getRegistrationsSiweStatementToSign(
                     smartAccount.accountAddress
                 )
             const safeTypedData = getSafeMessageEip712Data(
@@ -409,7 +409,7 @@ describe('RecoveryByCustodialGuardian', () => {
                     {signer: secondOwnerPublicAddress, signature: owner2signature},
                 ]
             )
-            expect(recoveryByCustodialGuardian.getRegistrations(
+            expect(recoveryByServiceGuardian.getRegistrations(
                 smartAccount.accountAddress,
                 siweMessage,
                 signature
@@ -418,7 +418,7 @@ describe('RecoveryByCustodialGuardian', () => {
 
         it('can create a new registration with the same parameters after deletion', async ()=>{
             const siweMessage =
-                recoveryByCustodialGuardian.createRegistrationToEmailRecoverySiweStatementToSign(
+                recoveryByServiceGuardian.createRegistrationToEmailRecoverySiweStatementToSign(
                     smartAccount.accountAddress,
                     email
                 )
@@ -452,7 +452,7 @@ describe('RecoveryByCustodialGuardian', () => {
                 ]
             )
             registrationChallengeId =
-                await recoveryByCustodialGuardian.createRegistrationToEmailRecovery(
+                await recoveryByServiceGuardian.createRegistrationToEmailRecovery(
                     smartAccount.accountAddress,
                     email,
                     siweMessage,
@@ -474,7 +474,7 @@ describe('RecoveryByCustodialGuardian', () => {
             const otp = otpRes[0]
 
             const registrationResult =
-                await recoveryByCustodialGuardian.submitRegistrationChallenge(
+                await recoveryByServiceGuardian.submitRegistrationChallenge(
                     registrationChallengeId, otp
                 );
             registrationId = registrationResult.registrationId;
@@ -483,20 +483,18 @@ describe('RecoveryByCustodialGuardian', () => {
         });
     });
 
-    describe('requestCustodialGuardianSignatureChallenge', () => { 
-        it('should fail if custodial guardian is not added as a guardian', async ()=>{
-            expect(recoveryByCustodialGuardian.requestCustodialGuardianSignatureChallenge(
+    describe('requestGuardianSignatureChallenge', () => {
+        it("should fail if the service's guardian is not added as a guardian", async ()=>{
+            // the Safe has the module enabled but no guardians on it yet: the service's module check answers
+            await expect(recoveryByServiceGuardian.requestGuardianSignatureChallenge(
                 smartAccount.accountAddress,
                 [newOwnerPublicAddress],
-                1
-            )).rejects.toThrow(
-                "This account has not set '" +
-                guardianAddress.toLowerCase() +
-                "' as a guardian"
-            );
+                1,
+                recoveryByGuardian.recoveryModuleAddress
+            )).rejects.toThrow("This account has no guardians on the");
         });
 
-        it('should succeed if custodial guardian is added as a guardian', async ()=>{
+        it("should succeed if the service's guardian is added as a guardian", async ()=>{
             const transction = srm.createAddGuardianWithThresholdMetaTransaction(
                 guardianAddress,
                 1n //threshold
@@ -532,10 +530,11 @@ describe('RecoveryByCustodialGuardian', () => {
             console.log("Useroperation receipt received.")
 
             const signatureRequest =
-                await recoveryByCustodialGuardian.requestCustodialGuardianSignatureChallenge(
+                await recoveryByServiceGuardian.requestGuardianSignatureChallenge(
                     smartAccount.accountAddress,
                     [newOwnerPublicAddress],
-                    1
+                    1,
+                    recoveryByGuardian.recoveryModuleAddress
                 );
             await new Promise(resolve => setTimeout(resolve, 5*1000)); //5 seconds
 
@@ -545,15 +544,15 @@ describe('RecoveryByCustodialGuardian', () => {
         });
     });
 
-    describe('submitCustodialGuardianSignatureChallenge', () => { 
+    describe('submitGuardianSignatureChallenge', () => { 
         it('should fail to activate if invalid requestId', async ()=>{
-            expect(recoveryByCustodialGuardian.submitCustodialGuardianSignatureChallenge(
+            expect(recoveryByServiceGuardian.submitGuardianSignatureChallenge(
                 "wrongrequestid", "wrongchallengeid", "wrongotp"
             )).rejects.toThrow("requestId not found");
         });
 
         it('should fail to activate if invalid otp', async ()=>{
-            expect(recoveryByCustodialGuardian.submitCustodialGuardianSignatureChallenge(
+            expect(recoveryByServiceGuardian.submitGuardianSignatureChallenge(
                 requestId, submitChallengeId, "wrongotp"
             )).rejects.toThrow("Invalid challenge");
         });
@@ -570,29 +569,30 @@ describe('RecoveryByCustodialGuardian', () => {
             }
             const otp = otpRes[0]
             const submitChallengeResult = 
-                await recoveryByCustodialGuardian.submitCustodialGuardianSignatureChallenge(
+                await recoveryByServiceGuardian.submitGuardianSignatureChallenge(
                     requestId, submitChallengeId, otp
                 );
             expect(submitChallengeResult.success).toBe(true);
-            expect(submitChallengeResult.custodianGuardianAddress).toBe(
+            expect(submitChallengeResult.guardianAddress).toBe(
                 guardianAddress.toLowerCase());
 
-            custodianGuardianAddress = 
-                submitChallengeResult.custodianGuardianAddress as string;
-            custodianGuardianSignature =
-                submitChallengeResult.custodianGuardianSignature as string;
+            recoveryGuardianAddress = 
+                submitChallengeResult.guardianAddress as string;
+            recoveryGuardianSignature =
+                submitChallengeResult.guardianSignature as string;
         });
     });
 
     describe('createAndExecuteRecoveryRequest', () => { 
         it('should succeed to finalize the recovery request', async () => {
             const recoveryRequest =
-                await recoveryByCustodialGuardian.createAndExecuteRecoveryRequest(
+                await recoveryByServiceGuardian.createAndExecuteRecoveryRequest(
                     smartAccount.accountAddress,
                     [newOwnerPublicAddress],
                     1,
-                    custodianGuardianAddress,
-                    custodianGuardianSignature
+                    recoveryGuardianAddress,
+                    recoveryGuardianSignature,
+                    recoveryByGuardian.recoveryModuleAddress
                 );
             const oldOwners = await smartAccount.getOwners(nodeUrl);
             expect(oldOwners).toStrictEqual(

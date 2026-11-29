@@ -11,12 +11,29 @@ cp .env.example .env
 # Edit .env — see notes below
 ```
 
+The examples use `safe-recovery-service-sdk` 1.0.0. To run them against this repository's
+own build instead (needed until 1.0.0 is published, since `yarn install` cannot resolve it before):
+
+```bash
+# in the repository root
+yarn install && yarn build
+# in examples/: depend on the local build (do not commit this package.json / yarn.lock change)
+yarn add safe-recovery-service-sdk@link:..
+```
+
+All three use the 3-minute v0.1.0 recovery module (`SocialRecoveryModuleGracePeriodSelector.After3Minutes`),
+which is for testnets only. Every recovery is bound to the module the Safe enabled, so if you
+change it in Example 01, change it in Example 03 too. Example 01 stops early if the service
+does not serve the module on your network.
+
 ## Examples
 
 ### 01 — Enable Email/SMS Recovery
 
 Deploys a Safe account with the Social Recovery Module, registers your email and/or SMS
-channels with the Candide Guardian Service, and adds the Candide Guardian on-chain.
+channels with the Candide Guardian Service, and adds the Candide Guardian on-chain. The
+service holds that one guardian key, never the account; in production, add your own
+guardians next to it.
 
 **Run once** — prints the Safe address you'll need for Examples 02 and 03.
 
@@ -70,6 +87,6 @@ yarn dev:recovery-flow
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 20+
 - Valid RPC endpoints for your target network
 - Candide Recovery Service URL

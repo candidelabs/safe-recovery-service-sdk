@@ -5,6 +5,10 @@
  * email and/or SMS channels with the Candide Guardian Service (OTP verification), and
  * adding the Candide Guardian on-chain so it can authorise future recovery requests.
  *
+ * The service holds one guardian key, never the account. It is meant as one guardian
+ * among the owner's others (friends, family, devices): a recovery it signs still waits
+ * out the module's grace period, during which the owner can cancel it.
+ *
  * Prerequisites:
  *   - Fill in .env (see .env.example): CHAIN_ID, RECOVERY_SERVICE_URL, BUNDLER_URL,
  *     NODE_URL, PAYMASTER_URL, SPONSORSHIP_POLICY_ID, USER_EMAIL,
@@ -29,7 +33,7 @@ import {
     SocialRecoveryModule,
     SocialRecoveryModuleGracePeriodSelector,
 } from "abstractionkit";
-import { RecoveryByCustodialGuardian, SafeRecoveryServiceSdkError } from "safe-recovery-service-sdk";
+import { getNetworkConfig, RecoveryByServiceGuardian, SafeRecoveryServiceSdkError } from "safe-recovery-service-sdk";
 import * as dotenv from 'dotenv';
 import * as readline from 'readline';
 
@@ -76,9 +80,21 @@ async function main() {
     console.log(`Safe Account: ${smartAccount.accountAddress}\n`);
 
     // Deploy Safe with the Social Recovery Module enabled
-    // Using the 3-minute grace period module for testing; change to After3Days / After7Days / After14Days for production
-    const srm = new SocialRecoveryModule(SocialRecoveryModuleGracePeriodSelector.After3Minutes);
+    // Using the 3-minute grace period module for testing; change to After3Days / After7Days / After14Days for production.
+    // Every recovery is bound to one module: Example 03 must use this same module.
+    const recoveryModuleAddress = SocialRecoveryModuleGracePeriodSelector.After3Minutes;
+    const srm = new SocialRecoveryModule(recoveryModuleAddress);
     const paymaster = new CandidePaymaster(paymasterUrl);
+
+    // The service must serve this module on this network, or recoveries on it are refused
+    const networkConfig = await getNetworkConfig(serviceUrl, chainId);
+    const servedModules = (networkConfig.modules ?? []).map((module) => module.address.toLowerCase());
+    if (!servedModules.includes(recoveryModuleAddress.toLowerCase())) {
+        throw new Error(
+            `The recovery service does not serve module ${recoveryModuleAddress} on chain ${chainId}. ` +
+            `Served modules: ${servedModules.join(", ") || "none"}`
+        );
+    }
 
     // Skip the enableModule meta-transaction if the Safe is already deployed and the module is already enabled
     // (e.g. when re-running this example with a persisted OWNER_PRIVATE_KEY)
@@ -111,7 +127,7 @@ async function main() {
         console.log(`Done. tx: ${deployResult.receipt.transactionHash}\n`);
     }
 
-    const custodialGuardianService = new RecoveryByCustodialGuardian(serviceUrl, chainId);
+    const guardianService = new RecoveryByServiceGuardian(serviceUrl, chainId);
 
     // Choose recovery channels
     console.log("Choose your recovery verification channels:");
@@ -136,12 +152,12 @@ async function main() {
     }
 
     // guardianAddress is the same regardless of how many channels are registered —
-    // it is a deterministic address derived from your Safe account by the Candide service.
+    // it is the service's guardian on this network (getNetworkConfig().guardianAddress).
     let candideGuardianAddress: string = '';
 
     // Register email channel (if selected)
     if (enableEmail) {
-        const emailRegistrationSiweMessage = custodialGuardianService.createRegistrationToEmailRecoverySiweStatementToSign(
+        const emailRegistrationSiweMessage = guardianService.createRegistrationToEmailRecoverySiweStatementToSign(
             smartAccount.accountAddress,
             userEmail
         );
@@ -168,7 +184,7 @@ async function main() {
             { signer: ownerAccount.address, signature: emailOwnerSignature }
         ]);
 
-        const emailRegistrationChallengeId = await custodialGuardianService.createRegistrationToEmailRecovery(
+        const emailRegistrationChallengeId = await guardianService.createRegistrationToEmailRecovery(
             smartAccount.accountAddress,
             userEmail,
             emailRegistrationSiweMessage,
@@ -177,7 +193,7 @@ async function main() {
 
         const emailOtpCode = await askQuestion(`\nOTP sent to ${userEmail} — enter code: `);
 
-        const emailRegistrationResult = await custodialGuardianService.submitRegistrationChallenge(
+        const emailRegistrationResult = await guardianService.submitRegistrationChallenge(
             emailRegistrationChallengeId,
             emailOtpCode
         );
@@ -188,7 +204,7 @@ async function main() {
 
     // Register SMS channel (if selected)
     if (enableSms) {
-        const smsRegistrationSiweMessage = custodialGuardianService.createRegistrationToSmsRecoverySiweStatementToSign(
+        const smsRegistrationSiweMessage = guardianService.createRegistrationToSmsRecoverySiweStatementToSign(
             smartAccount.accountAddress,
             userPhone
         );
@@ -211,7 +227,7 @@ async function main() {
             { signer: ownerAccount.address, signature: smsOwnerSignature }
         ]);
 
-        const smsRegistrationChallengeId = await custodialGuardianService.createRegistrationToSmsRecovery(
+        const smsRegistrationChallengeId = await guardianService.createRegistrationToSmsRecovery(
             smartAccount.accountAddress,
             userPhone,
             smsRegistrationSiweMessage,
@@ -220,7 +236,7 @@ async function main() {
 
         const smsOtpCode = await askQuestion(`\nOTP sent to ${userPhone} — enter code: `);
 
-        const smsRegistrationResult = await custodialGuardianService.submitRegistrationChallenge(
+        const smsRegistrationResult = await guardianService.submitRegistrationChallenge(
             smsRegistrationChallengeId,
             smsOtpCode
         );
@@ -249,7 +265,10 @@ async function main() {
     } else {
         const addGuardianTx = srm.createAddGuardianWithThresholdMetaTransaction(
             candideGuardianAddress,
-            1n // threshold 1 — only Candide Guardian is required to authorise recovery
+            // Threshold 1 keeps the example short: the Candide Guardian alone can start a recovery,
+            // which the owner can still cancel during the grace period. In production, add your
+            // own guardians (friends, family, devices) and raise the threshold.
+            1n
         );
 
         let addGuardianUserOp = await smartAccount.createUserOperation([addGuardianTx], nodeUrl, bundlerUrl);
@@ -273,7 +292,7 @@ async function main() {
     }
 
     // Verify setup with getRegistrations()
-    const registrationsSiweMessage = custodialGuardianService.getRegistrationsSiweStatementToSign(
+    const registrationsSiweMessage = guardianService.getRegistrationsSiweStatementToSign(
         smartAccount.accountAddress
     );
 
@@ -295,7 +314,7 @@ async function main() {
         { signer: ownerAccount.address, signature: registrationsOwnerSignature }
     ]);
 
-    const registrations = await custodialGuardianService.getRegistrations(
+    const registrations = await guardianService.getRegistrations(
         smartAccount.accountAddress,
         registrationsSiweMessage,
         registrationsSignature

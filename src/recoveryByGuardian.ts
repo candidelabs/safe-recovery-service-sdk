@@ -1,6 +1,13 @@
 import {SocialRecoveryModule} from "abstractionkit";
 import { SafeRecoveryServiceSdkError, ensureError } from "./errors";
-import { sendHttpRequest, SocialRecoveryModuleGracePeriodSelector } from "./utils";
+import { ServiceClient, ServiceOptions } from "./utils";
+
+export type RecoveryRequestStatus =
+    | "PENDING"
+    | "EXECUTION-IN-PROGRESS"
+    | "EXECUTED"
+    | "FINALIZATION-IN-PROGRESS"
+    | "FINALIZED";
 
 export type RecoveryByGuardianRequest = {
     id: string,
@@ -13,10 +20,51 @@ export type RecoveryByGuardianRequest = {
     signatures: string[],
     executeData: {sponsored: boolean, transactionHash?: string},
     finalizeData: {sponsored: boolean, transactionHash?: string},
-    status: "PENDING" | "EXECUTED" | "FINALIZED",
+    status: RecoveryRequestStatus,
     discoverable: boolean,
+    /** The recovery module the request was made on (lower case). Every later step uses it. */
+    moduleAddress?: string | null,
+    /** The request's recovery hash on its module. */
+    recoveryHash?: string | null,
     createdAt: string,
     updatedAt: string
+}
+
+/** Filters, order and page of `listRecoveryRequests`. */
+export type RecoveryRequestListFilters = {
+    nonce?: bigint,
+    nonce__lt?: bigint,
+    nonce__gt?: bigint,
+    nonce__lte?: bigint,
+    nonce__gte?: bigint,
+    createdAt?: Date | string,
+    createdAt__lt?: Date | string,
+    createdAt__gt?: Date | string,
+    createdAt__lte?: Date | string,
+    createdAt__gte?: Date | string,
+    status?: RecoveryRequestStatus,
+    /** Whether a RecoveryExecuted event of the request's module matches the request. */
+    executed?: boolean,
+    /** Whether a RecoveryFinalized event of the request's module matches the request. */
+    finalized?: boolean,
+    orderBy?: "createdAt" | "nonce",
+    /** Default "desc". */
+    order?: "asc" | "desc",
+    /** 1 to 50, default 20. */
+    limit?: number,
+    /** Default 0. */
+    offset?: number,
+}
+
+const LIST_FILTER_KEYS: readonly (keyof RecoveryRequestListFilters)[] = [
+    "nonce", "nonce__lt", "nonce__gt", "nonce__lte", "nonce__gte",
+    "createdAt", "createdAt__lt", "createdAt__gt", "createdAt__lte", "createdAt__gte",
+    "status", "executed", "finalized", "orderBy", "order", "limit", "offset",
+];
+
+function parseRecoveryRequest(request: RecoveryByGuardianRequest): RecoveryByGuardianRequest {
+    request.nonce = BigInt(request.nonce);
+    return request;
 }
 
 /**
@@ -41,11 +89,18 @@ export type RecoveryByGuardianRequest = {
  * 5. **Guardian Operations** – Handles guardian signature submission and
  *    recovery execution/finalization lifecycle.
  *
+ * Every request is bound to the recovery module given to the constructor: it
+ * is sent as `moduleAddress` to `create`, `fetchByAddress` and `listByAddress`,
+ * and the later steps (sign, execute, finalize) use the module saved on the
+ * request. Use the module the Safe has enabled and holds its guardians on (see
+ * `getNetworkConfig().modules`), v0.1.0 or v0.2.0.
+ *
  * Typical Usage:
  * ```ts
  * const recoveryService = new RecoveryByGuardian(
  *   "https://api.saferecovery.example",
  *   1n, // Ethereum mainnet chainId
+ *   SocialRecoveryModuleV0_2_0GracePeriodSelector.After7Days,
  * );
  *
  * // Fetch pending requests
@@ -67,16 +122,72 @@ export type RecoveryByGuardianRequest = {
 export class RecoveryByGuardian {
   readonly serviceEndpoint;
   readonly chainId;
-  readonly recoveryModuleAddress: SocialRecoveryModuleGracePeriodSelector;
+  readonly recoveryModuleAddress: string;
+  private readonly client: ServiceClient;
 
+  /**
+   * @param serviceEndpoint - Base URL of the recovery service.
+   * @param chainId - Chain ID of the network.
+   * @param recoveryModuleAddress - The recovery module the requests are made on:
+   *   a `SocialRecoveryModuleGracePeriodSelector` (v0.1.0) or
+   *   `SocialRecoveryModuleV0_2_0GracePeriodSelector` (v0.2.0) value, or any
+   *   address listed in `getNetworkConfig().modules`.
+   * @param options.authentication - The service's API key or bearer token, if it requires one.
+   * @param options.allowInsecureTransport - Send it over `http://` to a host other than loopback (off by default).
+   */
   constructor(
       serviceEndpoint: string,
       chainId: bigint,
-      recoveryModuleAddress: SocialRecoveryModuleGracePeriodSelector
+      recoveryModuleAddress: string,
+      options: ServiceOptions = {}
   ) {
       this.serviceEndpoint = serviceEndpoint;
       this.chainId = chainId;
       this.recoveryModuleAddress = recoveryModuleAddress;
+      this.client = new ServiceClient(serviceEndpoint, options);
+  }
+
+  /**
+   * Reads the recovery hash guardians sign, from the module on chain, at the
+   * module's current recovery nonce unless one is given. It is valid on this
+   * module only (its EIP-712 domain holds the module's address and version).
+   * An EOA guardian can sign it directly (e.g. viem `account.sign({ hash })`),
+   * which is equivalent to signing the module's EIP-712 typed data; use this
+   * for v0.2.0 modules, whose EIP-712 domain version differs from the one
+   * abstractionkit's `getRecoveryRequestEip712Data` builds.
+   * @param rpcNode RPC node URL.
+   * @param accountAddress Account to recover.
+   * @param newOwners New owner addresses.
+   * @param newThreshold New threshold.
+   * @param nonce The recovery nonce; read from the module when omitted.
+   */
+  async getRecoveryHash(
+      rpcNode: string,
+      accountAddress: string,
+      newOwners: string[],
+      newThreshold: number,
+      nonce?: bigint,
+  ): Promise<string> {
+    try {
+        const socialRecoveryModule = new SocialRecoveryModule(this.recoveryModuleAddress);
+        const recoveryNonce = nonce ?? await socialRecoveryModule.nonce(rpcNode, accountAddress);
+        return await socialRecoveryModule.getRecoveryHash(
+            rpcNode, accountAddress, newOwners, newThreshold, recoveryNonce
+        );
+    } catch (err) {
+        const error = ensureError(err);
+        throw new SafeRecoveryServiceSdkError(
+            "UNKNOWN_ERROR",
+            "failed fetching recovery hash",
+            {
+                cause: error,
+                context: {
+                    accountAddress,
+                    moduleAddress: this.recoveryModuleAddress,
+                }
+            }
+        );
+    }
   }
 
   /**
@@ -208,7 +319,8 @@ export class RecoveryByGuardian {
   }
 
    /**
-   * Retrieves all recovery requests for a given account and recovery nonce from the service API.
+   * Retrieves all recovery requests for a given account and recovery nonce from the service API,
+   * on this instance's recovery module only (every module starts each account's nonce at 0).
    * @param accountAddress Account address.
    * @param recoveryNonce Recovery nonce.
    * @returns List of recovery requests.
@@ -217,32 +329,93 @@ export class RecoveryByGuardian {
       accountAddress: string,
       recoveryNonce: bigint,
   ):Promise<RecoveryByGuardianRequest[]>{
-    const fullServiceEndpointUrl =
-        `${this.serviceEndpoint}/v1/recoveries/fetchByAddress`;
+    const path = "/v1/recoveries/fetchByAddress";
     const chainId = this.chainId as bigint;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const response = await this.client.request(
+        path,
         {
             account: accountAddress,
             chainId: parseInt(chainId.toString()),
+            moduleAddress: this.recoveryModuleAddress,
             nonce: "0x" + recoveryNonce.toString(16)
         },
         "get"
-    ) as RecoveryByGuardianRequest[];
-
-    for(const request of response){
-        request.nonce = BigInt(request.nonce);
+    );
+    if (!Array.isArray(response)) {
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            { context: { accountAddress, moduleAddress: this.recoveryModuleAddress } }
+        );
     }
-    return response;
+    return (response as RecoveryByGuardianRequest[]).map(parseRecoveryRequest);
   }
 
   /**
-   * Creates a new recovery request for an account with updated owners and threshold, signed by a guardian.
+   * Lists an account's recovery requests on this instance's recovery module,
+   * with optional filters, order and paging (`GET /v1/recoveries/listByAddress`).
+   * @param accountAddress Account address.
+   * @param filters Nonce and createdAt comparisons, status, executed/finalized, orderBy, order, limit, offset.
+   */
+  async listRecoveryRequests(
+      accountAddress: string,
+      filters: RecoveryRequestListFilters = {},
+  ): Promise<RecoveryByGuardianRequest[]> {
+    const path = "/v1/recoveries/listByAddress";
+    const query: Record<string, string | number | boolean | bigint> = {
+        account: accountAddress,
+        chainId: parseInt(this.chainId.toString()),
+        moduleAddress: this.recoveryModuleAddress,
+    };
+    for (const key of LIST_FILTER_KEYS) {
+        const value = filters[key];
+        if (value === undefined || value === null) continue;
+        query[key] = value instanceof Date ? value.toISOString() : value;
+    }
+    const response = await this.client.request(path, query, "get");
+    if (!Array.isArray(response)) {
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            { context: { accountAddress, moduleAddress: this.recoveryModuleAddress } }
+        );
+    }
+    return (response as RecoveryByGuardianRequest[]).map(parseRecoveryRequest);
+  }
+
+  /**
+   * Fetches one recovery request by its ID, whatever its module.
+   * @param id Recovery request ID.
+   * @returns The recovery request, with its `moduleAddress` and `recoveryHash`, or null if there is none.
+   */
+  async getRecoveryRequestById(id: string): Promise<RecoveryByGuardianRequest | null> {
+    let response;
+    try {
+        response = await this.client.request("/v1/recoveries/fetchById", { id }, "get");
+    } catch (err) {
+        if (err instanceof SafeRecoveryServiceSdkError && err.code === "HTTP_NOT_FOUND") {
+            return null;
+        }
+        throw err;
+    }
+    return parseRecoveryRequest(response as unknown as RecoveryByGuardianRequest);
+  }
+
+  /**
+   * Creates a new recovery request for an account with updated owners and threshold, signed by a guardian,
+   * on this instance's recovery module (sent as `moduleAddress`).
+   *
+   * The service checks that the account is a deployed Safe (an account with no
+   * code fails with `details.reason === "account-not-deployed"`), that the module
+   * is enabled on it and holds its guardians, and that no new owner is the
+   * zero address, the sentinel, the Safe itself or one of its guardians.
    * @param accountAddress Account being recovered.
    * @param newOwners New owner addresses.
    * @param newThreshold New threshold for signatures.
    * @param guardianAddress Guardian’s address.
-   * @param guardianSignature Guardian’s signature.
+   * @param guardianSignature Guardian’s signature over this module's recovery hash
+   *   (`getRecoveryHash`). An empty signature (`0x`) is accepted on v0.2.0 modules only,
+   *   for a contract guardian that approved the hash.
    * @returns The newly created recovery request.
    */
   async createRecoveryRequest(
@@ -252,20 +425,19 @@ export class RecoveryByGuardian {
       guardianAddress: string,
       guardianSignature: string,
   ):Promise<RecoveryByGuardianRequest>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/recoveries/create`;
     const chainId = this.chainId as bigint;
 
-    const response = await sendHttpRequest(fullServiceEndpointUrl, {
+    const response = await this.client.request("/v1/recoveries/create", {
         account: accountAddress,
         newOwners,
         newThreshold,
         chainId: parseInt(chainId.toString()),
+        moduleAddress: this.recoveryModuleAddress,
         signer: guardianAddress,
         signature: guardianSignature
-    }) as RecoveryByGuardianRequest;
-   
-    response.nonce = BigInt(response.nonce);
-    return response;
+    }) as unknown as RecoveryByGuardianRequest;
+
+    return parseRecoveryRequest(response);
   }
 
   /**
@@ -278,8 +450,8 @@ export class RecoveryByGuardian {
   async submitGuardianSignatureForRecoveryRequest(
       id: string, guardianAddress: string, guardianSignature: string
   ): Promise<boolean>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/recoveries/sign`;
-    const response = await sendHttpRequest(fullServiceEndpointUrl, {
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/recoveries/sign");
+    const response = await this.client.request("/v1/recoveries/sign", {
         id,
         signer: guardianAddress,
         signature: guardianSignature
@@ -298,7 +470,6 @@ export class RecoveryByGuardian {
                 context:{
                     id,
                     signer: guardianAddress,
-                    signature: guardianSignature
                 }
             }
         );
@@ -313,8 +484,8 @@ export class RecoveryByGuardian {
    * @returns True if execution was successful, false otherwise.
    */
   async executeRecoveryRequest(id: string): Promise<boolean>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/recoveries/execute`;
-    const response = await sendHttpRequest(fullServiceEndpointUrl, {id});
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/recoveries/execute");
+    const response = await this.client.request("/v1/recoveries/execute", {id});
     if (
         typeof response !== 'object' ||
         response === null ||
@@ -342,8 +513,8 @@ export class RecoveryByGuardian {
    * @returns True if finalization was successful, false otherwise.
    */
   async finalizeRecoveryRequest(id: string): Promise<boolean>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/recoveries/finalize`;
-    const response = await sendHttpRequest(fullServiceEndpointUrl, {id});
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/recoveries/finalize");
+    const response = await this.client.request("/v1/recoveries/finalize", {id});
 
     if (
         typeof response !== 'object' ||
