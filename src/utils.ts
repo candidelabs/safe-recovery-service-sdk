@@ -1,7 +1,7 @@
 import { ensureError, HttpErrorCodeDict, SafeRecoveryServiceSdkError } from "./errors";
 import { RecoveryByGuardianRequest } from "./recoveryByGuardian";
 import { AlertsSubscription } from "./alerts";
-import { Registration, SignatureRequest } from "./recoveryByCustodialGuardian";
+import { Registration, SignatureRequest } from "./recoveryByServiceGuardian";
 import { JsonRpcError } from "abstractionkit";
 
 export enum SocialRecoveryModuleGracePeriodSelector {

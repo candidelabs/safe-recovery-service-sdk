@@ -20,8 +20,13 @@ export type SignatureRequest = {
 }
 
 /**
- * RecoveryByCustodialGuardian provides an interface to interact with the
- * Safe Recovery Service using custodial guardians (via email or SMS).
+ * RecoveryByServiceGuardian makes the Safe Recovery Service's guardian one of
+ * an account's guardians. The service holds one guardian key, never the
+ * account, and signs a recovery once the user proves control of the email
+ * addresses and phone numbers registered for the account (one-time codes).
+ * It is meant as one guardian among the owner's others (friends, family,
+ * devices): a recovery it signs still waits out the module's grace period,
+ * during which the owner can cancel it.
  *
  * It supports:
  * - Registering and removing recovery methods (email or SMS).
@@ -31,7 +36,7 @@ export type SignatureRequest = {
  *
  * @example
  * ```ts
- * const recovery = new RecoveryByCustodialGuardian(
+ * const recovery = new RecoveryByServiceGuardian(
  *  "https://service.endpoint",
  *  1n //chainId
  * );
@@ -52,14 +57,14 @@ export type SignatureRequest = {
  *
  * @throws {SafeRecoveryServiceSdkError}
  */
-export class RecoveryByCustodialGuardian {
+export class RecoveryByServiceGuardian {
   readonly serviceEndpoint;
   readonly chainId;
   readonly siweDomain;
   readonly siweUri;
 
   /**
-   * Creates a new RecoveryByCustodialGuardian instance.
+   * Creates a new RecoveryByServiceGuardian instance.
    * @param serviceEndpoint - Base URL of the recovery service.
    * @param chainId - Blockchain chain ID.
    * @param overrides - Optional overrides for SIWE domain and URI.
@@ -422,13 +427,14 @@ export class RecoveryByCustodialGuardian {
   }
 
   /**
-   * Requests custodial guardian signature challenge.
+   * Asks the guardian to sign a recovery: a code is sent to every target
+   * registered for the account, to submit with `submitGuardianSignatureChallenge`.
    * @param accountAddress - Safe's account address.
    * @param newOwners - List of new owners for the Safe.
    * @param newThreshold - New threshold value.
    * @returns SignatureRequest object.
    */
-  async requestCustodialGuardianSignatureChallenge(
+  async requestGuardianSignatureChallenge(
       accountAddress: string, newOwners: string[], newThreshold: number
   ) :Promise<SignatureRequest>{
     const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/signature/request`;
@@ -466,20 +472,21 @@ export class RecoveryByCustodialGuardian {
   }
 
   /**
-   * Submit custodial guardian signature challenge.
+   * Submits one code of a signature request. Once enough codes are verified
+   * (`requiredVerifications`), the guardian signs the recovery hash.
    * @param requestId - ID of the signature request.
    * @param challengeId - ID of the OTP challenge.
    * @param otpChallenge - OTP value.
-   * @returns Object with success flag,
-   * custodianGuardianAddress and custodianGuardianSignature are
-   * retuned if collectedVerifications >= signatureRequest.requiredVerifications
+   * @returns Object with success flag; guardianAddress and guardianSignature
+   * (the service's `signer` and `signature`) are returned once
+   * collectedVerifications >= signatureRequest.requiredVerifications
    */
-  async submitCustodialGuardianSignatureChallenge(
+  async submitGuardianSignatureChallenge(
       requestId: string, challengeId: string, otpChallenge: string
   ) :Promise<{
         success: boolean;
-        custodianGuardianAddress?: string;
-        custodianGuardianSignature?: string;
+        guardianAddress?: string;
+        guardianSignature?: string;
     }>
   {
     const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/signature/submit`;
@@ -499,13 +506,15 @@ export class RecoveryByCustodialGuardian {
 
     return {
         success: response.success,
-        custodianGuardianAddress: response.signer,
-        custodianGuardianSignature: response.signature
+        guardianAddress: response.signer,
+        guardianSignature: response.signature
     };
   }
 
   /**
-   * Creates and executes a recovery request for a Safe account using a guardian.
+   * Creates and executes a recovery request for a Safe account with the
+   * guardian's signature. The recovery then waits out the module's grace
+   * period, during which the owner can cancel it, before it can be finalized.
    *
    * This function performs the following steps:
    * 1. Fetches the network configuration for the given chain.
@@ -518,16 +527,16 @@ export class RecoveryByCustodialGuardian {
    * @param accountAddress - The Safe account address to recover.
    * @param newOwners - An array of new owner addresses for the Safe.
    * @param newThreshold - The new threshold.
-   * @param custodianGuardianAddress - The address of the custodian guardian authorizing the recovery.
-   * @param custodianGuardianSignature - The signature from the custodian guardian.
+   * @param guardianAddress - The guardian's address, from `submitGuardianSignatureChallenge`.
+   * @param guardianSignature - The guardian's signature, from `submitGuardianSignatureChallenge`.
    * @returns RecoveryByGuardianRequest - The created recovery request object.
    */
   async createAndExecuteRecoveryRequest(
       accountAddress: string,
       newOwners: string[],
       newThreshold: number,
-      custodianGuardianAddress:string,
-      custodianGuardianSignature:string
+      guardianAddress:string,
+      guardianSignature:string
   ) :Promise<RecoveryByGuardianRequest>{
       const networkConfig = await getNetworkConfig(this.serviceEndpoint, this.chainId);
       const recoveryByGuardian = new RecoveryByGuardian(
@@ -540,8 +549,8 @@ export class RecoveryByCustodialGuardian {
           accountAddress,
           newOwners,
           newThreshold,
-          custodianGuardianAddress,
-          custodianGuardianSignature
+          guardianAddress,
+          guardianSignature
       )
       const success = await recoveryByGuardian.executeRecoveryRequest(
           recoveryRequest.id

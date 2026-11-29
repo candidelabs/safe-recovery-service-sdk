@@ -1,4 +1,4 @@
-export * from "./recoveryByCustodialGuardian";
+export * from "./recoveryByServiceGuardian";
 export * from "./recoveryByGuardian";
 export * from "./alerts";
 export { generateSIWEMessage } from "./siwe";
