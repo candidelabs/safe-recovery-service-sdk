@@ -1,12 +1,21 @@
-import { getNetworkConfig, sendHttpRequest } from "./utils";
-import { generateSIWEMessage } from "./siwe";
+import { fallbackRecoveryModule, getNetworkConfig, ServiceClient, ServiceOptions } from "./utils";
+import { generateSIWEMessage, SiweMessageOptions } from "./siwe";
 import { SafeRecoveryServiceSdkError, ensureError } from "./errors";
 import { RecoveryByGuardianRequest, RecoveryByGuardian } from "./recoveryByGuardian";
+import { AccountMetadata } from "./accountMetadata";
+import { assertVerifiedTargetToken } from "./targetVerification";
 
 export type Registration = {
     id: string;
     channel: string;
     target: string;
+}
+
+/** The registrations of an account on a chain, and the account's metadata there. */
+export type RegistrationsWithMetadata = {
+    registrations: Registration[];
+    /** `{}` when there is none. May hold the service's `_factory` / `_factoryData` (see `getAccountInitData`). */
+    metadata: AccountMetadata;
 }
 
 export type SignatureRequest = {
@@ -19,6 +28,78 @@ export type SignatureRequest = {
     }[];
 }
 
+/** Options of a registration request. */
+export type RegistrationOptions = {
+    /**
+     * The account's metadata on this chain (e.g. `{label: "Savings"}`), which
+     * replaces the stored one whole (`{}` removes it; the service's reserved keys
+     * stay). Left out, the stored metadata is kept. Without a verified-target
+     * token it is stored when the code is submitted.
+     */
+    metadata?: AccountMetadata;
+}
+
+export type SponsoredDeploymentStatus = "pending" | "deployed" | "failed";
+
+/** Why an attempt of a sponsored deployment failed. */
+export type SponsoredDeploymentFailureReason =
+    | "would-revert"
+    | "retries-exhausted"
+    | "expired"
+    | "reverted"
+    | "gas-limit-exceeded"
+    | "interrupted"
+    | "no-code"
+    | "unconfirmed";
+
+/** `details.reason` of a refused `requestSponsoredDeployment`. */
+export type SponsoredDeploymentRefusalReason =
+    | "sponsorship-disabled"
+    | "not-registered"
+    | "attempts-exhausted"
+    | "no-init-data"
+    | "factory-not-sponsored"
+    | "limit-target"
+    | "limit-total"
+    | "deployment-would-fail"
+    | "no-guardian"
+    | "gas-limit"
+    | "sponsorship-unavailable";
+
+/** What `requestSponsoredDeployment` answers. */
+export type SponsoredDeployment = {
+    /** Lower case. */
+    account: string;
+    chainId: number;
+    status: SponsoredDeploymentStatus;
+    /** Present when this service's transaction deployed the account. */
+    transactionHash?: string;
+    failureReason?: SponsoredDeploymentFailureReason | string;
+}
+
+/** The recorded state of a sponsored deployment, from `getSponsoredDeployment`. */
+export type SponsoredDeploymentState = SponsoredDeployment & {
+    /** The number of attempts so far. */
+    attempts: number;
+    /** ISO 8601. */
+    requestedAt: string;
+}
+
+const DEFAULT_DEPLOYMENT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_DEPLOYMENT_POLL_INTERVAL_MS = 5 * 1000;
+
+function isSponsoredDeployment(value: unknown): value is SponsoredDeployment {
+    if (typeof value !== "object" || value === null) return false;
+    const entry = value as Record<string, unknown>;
+    return typeof entry["account"] === "string" &&
+        typeof entry["chainId"] === "number" &&
+        (entry["status"] === "pending" || entry["status"] === "deployed" || entry["status"] === "failed");
+}
+
+function isMetadataObject(value: unknown): value is AccountMetadata {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * RecoveryByServiceGuardian makes the Safe Recovery Service's guardian one of
  * an account's guardians. The service holds one guardian key, never the
@@ -29,9 +110,11 @@ export type SignatureRequest = {
  * during which the owner can cancel it.
  *
  * It supports:
- * - Registering and removing recovery methods (email or SMS).
- * - Submitting OTP challenges to complete registration.
- * - Requesting and executing account recovery flows.
+ * - Registering and removing recovery methods (email or SMS), with optional account metadata.
+ * - Submitting OTP challenges to complete registration, or registering at once
+ *   with a verified-target token (see `TargetVerification`).
+ * - Requesting and executing account recovery flows, bound to a recovery module.
+ * - The sponsored deployment of an account that registered before it was deployed.
  * - Managing SIWE (Sign-In With Ethereum) statements for all flows.
  *
  * @example
@@ -51,6 +134,7 @@ export type SignatureRequest = {
  * const challengeId = await recovery.createRegistrationToEmailRecovery(
  *   "0xSafeAccount",
  *   "user@example.com",
+ *   siweMessage,
  *   "0xSignature"
  * );
  * ```
@@ -62,12 +146,15 @@ export class RecoveryByServiceGuardian {
   readonly chainId;
   readonly siweDomain;
   readonly siweUri;
+  private readonly client: ServiceClient;
+  private readonly serviceOptions: ServiceOptions;
 
   /**
    * Creates a new RecoveryByServiceGuardian instance.
    * @param serviceEndpoint - Base URL of the recovery service.
    * @param chainId - Blockchain chain ID.
-   * @param overrides - Optional overrides for SIWE domain and URI.
+   * @param overrides - Optional overrides for SIWE domain and URI, and the
+   *   service's API key or bearer token (`authentication`) if it requires one.
    */
   constructor(
       serviceEndpoint: string,
@@ -75,30 +162,42 @@ export class RecoveryByServiceGuardian {
       overrides: {
         siweDomain?: string,
         siweUri?: string
-      } = {}
+      } & ServiceOptions = {}
   ) {
       this.serviceEndpoint = serviceEndpoint;
       this.chainId = chainId;
       this.siweDomain = overrides.siweDomain?? "service://safe-recovery-service";
       this.siweUri = overrides.siweUri?? "service://safe-recovery-service";
+      this.serviceOptions = { authentication: overrides.authentication };
+      this.client = new ServiceClient(serviceEndpoint, overrides.authentication);
+  }
+
+  private siweMessage(
+      accountAddress: string, statement: string, siweOptions?: SiweMessageOptions
+  ): string {
+    return generateSIWEMessage(
+        accountAddress,
+        statement,
+        this.chainId,
+        this.siweDomain,
+        this.siweUri,
+        siweOptions
+    );
   }
 
   /**
    * Generates a SIWE statement for retrieving all authentication methods.
    * @param accountAddress - a safe account address.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead) for a signature that takes long to collect.
    * @returns SIWE message string.
    */
-  getRegistrationsSiweStatementToSign(accountAddress: string): string{
+  getRegistrationsSiweStatementToSign(
+      accountAddress: string, siweOptions?: SiweMessageOptions
+  ): string{
     let statement =
         "I request to retrieve all authentication methods currently registered to my account with Safe Recovery Service";
     try {
-        return generateSIWEMessage(
-          accountAddress,
-          statement,
-          this.chainId,
-          this.siweDomain,
-          this.siweUri
-        );
+        return this.siweMessage(accountAddress, statement, siweOptions);
     } catch (err) {
         const error = ensureError(err);
 
@@ -121,7 +220,8 @@ export class RecoveryByServiceGuardian {
    * Retrieves all registered authentication methods for an account.
    * @param accountAddress - a safe account address.
    * @param siweMessage - SIWE message to sign by an owner.
-   * @param eip1271SiweContractSignature - EIP-1271 contract signature for SIWE.
+   * @param eip1271SiweContractSignature - EIP-1271 contract signature for SIWE
+   *   (ERC-6492-wrapped for an account that is not deployed yet).
    * @returns Array of Registration objects.
    */
   async getRegistrations(
@@ -129,10 +229,30 @@ export class RecoveryByServiceGuardian {
       siweMessage: string,
       eip1271SiweContractSignature: string
   ): Promise<Registration[]> {
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/registrations`;
+    const { registrations } = await this.getRegistrationsWithMetadata(
+        accountAddress, siweMessage, eip1271SiweContractSignature
+    );
+    return registrations;
+  }
 
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+  /**
+   * Retrieves all registered authentication methods for an account, and the
+   * account's metadata on this chain. Signed with the statement of
+   * `getRegistrationsSiweStatementToSign`.
+   * @param accountAddress - a safe account address.
+   * @param siweMessage - SIWE message to sign by an owner.
+   * @param eip1271SiweContractSignature - EIP-1271 contract signature for SIWE
+   *   (ERC-6492-wrapped for an account that is not deployed yet).
+   */
+  async getRegistrationsWithMetadata(
+      accountAddress: string,
+      siweMessage: string,
+      eip1271SiweContractSignature: string
+  ): Promise<RegistrationsWithMetadata> {
+    const path = "/v1/auth/registrations";
+
+    const response = await this.client.request(
+        path,
         {
             account: accountAddress,
             chainId: parseInt(this.chainId.toString()),
@@ -140,9 +260,20 @@ export class RecoveryByServiceGuardian {
             signature: eip1271SiweContractSignature
         },
         "get"
-    )as {registrations:Registration[]}; 
-    const registrations = response["registrations"] as Registration[];
+    ) as {registrations: Registration[], metadata?: AccountMetadata};
+    const registrations = response["registrations"];
 
+    if (!Array.isArray(registrations)) {
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            {
+                context:{
+                    response:JSON.stringify(response),
+                }
+            }
+        );
+    }
     for(const element of registrations){
         if (
             typeof element !== 'object' || element === null ||
@@ -152,7 +283,7 @@ export class RecoveryByServiceGuardian {
         ){
             throw new SafeRecoveryServiceSdkError(
                 "BAD_DATA",
-                `${fullServiceEndpointUrl} failed`,
+                `${this.client.displayUrl(path)} failed`,
                 {
                     context:{
                         response:JSON.stringify(response),
@@ -161,43 +292,52 @@ export class RecoveryByServiceGuardian {
             );
         }
     }
-    return registrations;
+    // a service older than account metadata answers no metadata
+    const metadata = isMetadataObject(response["metadata"]) ? response["metadata"] : {};
+    return { registrations, metadata };
   }
 
   /**
    * Generates a SIWE statement for registering an email recovery method.
    * @param accountAddress - User's account address.
    * @param email - Email to register.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead) for a signature that takes long to collect.
    * @returns SIWE message string.
    */
    createRegistrationToEmailRecoverySiweStatementToSign(
     accountAddress: string,
     email: string,
+    siweOptions?: SiweMessageOptions
   ): string{
       return this.createRegistrationToRecoverySiweStatementToSign(
-          accountAddress, "email", email
-      ); 
-  } 
+          accountAddress, "email", email, siweOptions
+      );
+  }
 
   /**
-   * Registers an email recovery method.
+   * Registers an email recovery method. A code is sent to the email address,
+   * to submit with `submitRegistrationChallenge`.
    * @param accountAddress - User's account address.
    * @param email - Email to register.
+   * @param siweMessage - SIWE message to sign by an owner.
    * @param eip1271SiweContractSignature - EIP-1271 contract signature.
+   * @param options - Optional account `metadata`.
    * @returns Challenge ID string.
    */
    async createRegistrationToEmailRecovery(
       accountAddress: string,
       email: string,
       siweMessage: string,
-      eip1271SiweContractSignature: string
+      eip1271SiweContractSignature: string,
+      options: RegistrationOptions = {}
   ): Promise<string>{
     return await this.createRegistrationToRecovery(
         accountAddress,
         "email",
         email,
         siweMessage,
-        eip1271SiweContractSignature
+        eip1271SiweContractSignature,
+        options
     )
   }
 
@@ -205,71 +345,79 @@ export class RecoveryByServiceGuardian {
    * Generates a SIWE statement for registering an SMS recovery method.
    * @param accountAddress - User's account address.
    * @param phoneNumber - Phone number to register.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead) for a signature that takes long to collect.
    * @returns SIWE message string.
    */
    createRegistrationToSmsRecoverySiweStatementToSign(
     accountAddress: string,
     phoneNumber: string,
+    siweOptions?: SiweMessageOptions
   ): string{
       return this.createRegistrationToRecoverySiweStatementToSign(
-          accountAddress, "sms", phoneNumber
-      ); 
-  } 
+          accountAddress, "sms", phoneNumber, siweOptions
+      );
+  }
 
   /**
-   * Registers an SMS recovery method.
+   * Registers an SMS recovery method. A code is sent to the phone number, to
+   * submit with `submitRegistrationChallenge`.
    * @param accountAddress - User's account address.
    * @param phoneNumber - Phone number to register.
+   * @param siweMessage - SIWE message to sign by an owner.
    * @param eip1271SiweContractSignature - EIP-1271 contract signature.
+   * @param options - Optional account `metadata`.
    * @returns Challenge ID string.
    */
   async createRegistrationToSmsRecovery(
       accountAddress: string,
       phoneNumber: string,
       siweMessage: string,
-      eip1271SiweContractSignature: string
+      eip1271SiweContractSignature: string,
+      options: RegistrationOptions = {}
   ): Promise<string>{
     return await this.createRegistrationToRecovery(
         accountAddress,
         "sms",
         phoneNumber,
         siweMessage,
-        eip1271SiweContractSignature
+        eip1271SiweContractSignature,
+        options
     )
   }
 
   /**
-   * Generates a SIWE statement for registering a recovery method.
+   * Generates a SIWE statement for registering a recovery method. The same
+   * statement serves `createRegistrationToRecovery` and
+   * `createRegistrationToRecoveryWithVerifiedTarget`.
    * @param accountAddress - User's account address.
    * @param channel - Recovery channel ("sms" or "email").
    * @param channelTarget - Target (email address or phone number).
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead) for a signature that takes long to collect.
    * @returns SIWE message string.
    */
   createRegistrationToRecoverySiweStatementToSign(
     accountAddress: string,
     channel: "sms" | "email",
     channelTarget: string,
+    siweOptions?: SiweMessageOptions
   ): string{
     let statement =
         "I authorize Safe Recovery Service to sign a recovery request for my account after I authenticate using {{target}} (via {{channel}})";
     statement = statement.replace(
           "{{target}}", channelTarget).replace("{{channel}}", channel);
-        return generateSIWEMessage(
-          accountAddress,
-          statement,
-          this.chainId,
-          this.siweDomain,
-          this.siweUri
-        );
+    return this.siweMessage(accountAddress, statement, siweOptions);
   }
 
   /**
-   * Registers a recovery method.
+   * Registers a recovery method. A code is sent to the target, to submit with
+   * `submitRegistrationChallenge`.
    * @param accountAddress - User's account address.
    * @param channel - Recovery channel ("sms" or "email").
    * @param channelTarget - Target (email address or phone number).
    * @param siweMessage - SIWE message to sign by an owner.
-   * @param eip1271SiweContractSignature - EIP-1271 contract signature.
+   * @param eip1271SiweContractSignature - EIP-1271 contract signature
+   *   (ERC-6492-wrapped for an account that is not deployed yet).
+   * @param options - Optional account `metadata`, stored when the code is submitted.
    * @returns Challenge ID string.
    */
   async createRegistrationToRecovery(
@@ -277,18 +425,20 @@ export class RecoveryByServiceGuardian {
       channel: "sms" | "email",
       channelTarget: string,
       siweMessage: string,
-      eip1271SiweContractSignature: string
+      eip1271SiweContractSignature: string,
+      options: RegistrationOptions = {}
   ): Promise<string>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/register`;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const path = "/v1/auth/register";
+    const response = await this.client.request(
+        path,
         {
             account: accountAddress,
             chainId: parseInt(this.chainId.toString()),
             channel,
             target: channelTarget,
             message: siweMessage,
-            signature: eip1271SiweContractSignature
+            signature: eip1271SiweContractSignature,
+            ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
         }
     );
 
@@ -298,7 +448,7 @@ export class RecoveryByServiceGuardian {
     ){
         throw new SafeRecoveryServiceSdkError(
             "BAD_DATA",
-            `${fullServiceEndpointUrl} failed`,
+            `${this.client.displayUrl(path)} failed`,
             {
                 cause:ensureError(response),
                 context:{
@@ -316,9 +466,80 @@ export class RecoveryByServiceGuardian {
     }
   }
 
+  /**
+   * Registers a recovery method with a verified-target token, from
+   * `TargetVerification.submitVerification` for the same channel and target:
+   * the registration is created at once, with no code sent. The SIWE signature
+   * is still required, with the statement of
+   * `createRegistrationToRecoverySiweStatementToSign`.
+   *
+   * The token is checked before the SIWE message, so a refused token (403
+   * `Invalid or expired verifiedTargetToken`) leaves the message's nonce unused:
+   * it can be sent again with `createRegistrationToRecovery`. A target already
+   * registered for the account answers 409, which still stores the init data of
+   * an account that is not deployed yet.
+   * @param accountAddress - User's account address.
+   * @param channel - Recovery channel ("sms" or "email").
+   * @param channelTarget - Target (email address or phone number).
+   * @param siweMessage - SIWE message to sign by an owner.
+   * @param eip1271SiweContractSignature - EIP-1271 contract signature
+   *   (ERC-6492-wrapped for an account that is not deployed yet).
+   * @param verifiedTargetToken - The token proving control of the target.
+   * @param options - Optional account `metadata`, stored with the registration.
+   * @returns Object containing registrationId and guardianAddress.
+   */
+  async createRegistrationToRecoveryWithVerifiedTarget(
+      accountAddress: string,
+      channel: "sms" | "email",
+      channelTarget: string,
+      siweMessage: string,
+      eip1271SiweContractSignature: string,
+      verifiedTargetToken: string,
+      options: RegistrationOptions = {}
+  ): Promise<{registrationId: string, guardianAddress: string}>{
+    assertVerifiedTargetToken(verifiedTargetToken);
+    const path = "/v1/auth/register";
+    const response = await this.client.request(
+        path,
+        {
+            account: accountAddress,
+            chainId: parseInt(this.chainId.toString()),
+            channel,
+            target: channelTarget,
+            message: siweMessage,
+            signature: eip1271SiweContractSignature,
+            verifiedTargetToken,
+            ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+        }
+    );
+
+    if (
+        typeof response !== 'object' || response === null || Array.isArray(response) ||
+        typeof response["registrationId"] !== 'string' ||
+        typeof response["guardianAddress"] !== 'string'
+    ){
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            {
+                cause:ensureError(response),
+                context:{
+                    account: accountAddress,
+                    chainId: parseInt(this.chainId.toString()),
+                    channel,
+                }
+            }
+        );
+    }
+    return {
+        registrationId: response["registrationId"],
+        guardianAddress: response["guardianAddress"],
+    };
+  }
 
   /**
-   * Submits the OTP challenge for a registration.
+   * Submits the OTP challenge for a registration. Submitting the same code
+   * again answers with the registration already created.
    * @param challengeId - Challenge ID from registration.
    * @param otpChallenge - OTP value.
    * @returns Object containing registrationId and guardianAddress.
@@ -326,9 +547,9 @@ export class RecoveryByServiceGuardian {
   async submitRegistrationChallenge(
       challengeId: string, otpChallenge: string
   ) :Promise<{registrationId: string, guardianAddress: string}>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/submit`;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const path = "/v1/auth/submit";
+    const response = await this.client.request(
+        path,
         {
             challengeId,
             challenge: otpChallenge
@@ -345,12 +566,11 @@ export class RecoveryByServiceGuardian {
     ){
         throw new SafeRecoveryServiceSdkError(
             "BAD_DATA",
-            `${fullServiceEndpointUrl} failed`,
+            `${this.client.displayUrl(path)} failed`,
             {
                 cause:ensureError(response),
                 context:{
                     challengeId,
-                    challenge: otpChallenge
                 }
             }
         );
@@ -360,29 +580,87 @@ export class RecoveryByServiceGuardian {
   }
 
   /**
+   * Generates a SIWE statement for updating the account's metadata.
+   * @param accountAddress - Safe's account address.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead) for a signature that takes long to collect.
+   * @returns SIWE message string.
+   */
+  updateAccountMetadataSiweStatementToSign(
+      accountAddress: string, siweOptions?: SiweMessageOptions
+  ): string{
+    const statement =
+        "I request to update the metadata stored for my account with Safe Recovery Service";
+    return this.siweMessage(accountAddress, statement, siweOptions);
+  }
+
+  /**
+   * Replaces the account's metadata on this chain, whole; `{}` removes it. The
+   * service's reserved keys (starting with `_`) cannot be sent and are kept:
+   * strip them with `getAppAccountMetadata` before writing back an object read
+   * from the service. Fails with 404 when the account has no registration on
+   * this chain.
+   * @param accountAddress - Safe's account address.
+   * @param metadata - The app's metadata (string keys to string values).
+   * @param siweMessage - SIWE message to sign by an owner.
+   * @param eip1271SiweContractSignature - EIP-1271 contract signature
+   *   (ERC-6492-wrapped for an account that is not deployed yet).
+   * @returns The metadata as stored, reserved keys included.
+   */
+  async updateAccountMetadata(
+      accountAddress: string,
+      metadata: AccountMetadata,
+      siweMessage: string,
+      eip1271SiweContractSignature: string
+  ): Promise<AccountMetadata>{
+    const path = "/v1/auth/metadata";
+    const response = await this.client.request(
+        path,
+        {
+            account: accountAddress,
+            chainId: parseInt(this.chainId.toString()),
+            metadata,
+            message: siweMessage,
+            signature: eip1271SiweContractSignature
+        }
+    );
+    if (
+        typeof response !== 'object' || response === null || Array.isArray(response) ||
+        !isMetadataObject(response["metadata"])
+    ){
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            {
+                context:{
+                    account: accountAddress,
+                    chainId: parseInt(this.chainId.toString()),
+                }
+            }
+        );
+    }
+    return response["metadata"];
+  }
+
+  /**
    * Generates a SIWE statement for deleting a registration.
    * @param accountAddress - Safe's account address.
    * @param registrationId - Registration ID to remove.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead) for a signature that takes long to collect.
    * @returns SIWE message string.
    */
   deleteRegistrationSiweStatementToSign(
-      accountAddress: string, registrationId: string
+      accountAddress: string, registrationId: string, siweOptions?: SiweMessageOptions
   ): string{
     let statement =
         "I request to remove the authentication method with registration ID {{id}} from my account on Safe Recovery Service";
 
     statement = statement.replace("{{id}}", registrationId);
-        return generateSIWEMessage(
-          accountAddress,
-          statement,
-          this.chainId,
-          this.siweDomain,
-          this.siweUri
-        );
+    return this.siweMessage(accountAddress, statement, siweOptions);
   }
 
   /**
-   * Deletes a registration from the service.
+   * Deletes a registration from the service. Deleting the account's last
+   * registration on the chain also deletes its metadata there.
    * @param registrationId - Registration ID to remove.
    * @param siweMessage - SIWE message to sign by an owner.
    * @param eip1271SiweContractSignature - EIP-1271 contract signature.
@@ -393,9 +671,9 @@ export class RecoveryByServiceGuardian {
       siweMessage: string,
       eip1271SiweContractSignature: string
   ): Promise<boolean>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/delete`;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const path = "/v1/auth/delete";
+    const response = await this.client.request(
+        path,
         {
             registrationId,
             message: siweMessage,
@@ -411,7 +689,7 @@ export class RecoveryByServiceGuardian {
     ){
         throw new SafeRecoveryServiceSdkError(
             "BAD_DATA",
-            `${fullServiceEndpointUrl} failed`,
+            `${this.client.displayUrl(path)} failed`,
             {
                 cause:ensureError(response),
                 context:{
@@ -429,22 +707,33 @@ export class RecoveryByServiceGuardian {
   /**
    * Asks the guardian to sign a recovery: a code is sent to every target
    * registered for the account, to submit with `submitGuardianSignatureChallenge`.
+   *
+   * The request is bound to a recovery module: the one given, else the
+   * network's fallback module (deprecated, and refused on a network without
+   * one). Pass the module the Safe has enabled and holds the guardian on, and
+   * the same module to `createAndExecuteRecoveryRequest`.
+   *
+   * An account with no code fails with `details.reason === "account-not-deployed"`
+   * (see `isAccountNotDeployedError`); `details.sponsoredDeployment` says
+   * whether `requestSponsoredDeployment` can deploy it.
    * @param accountAddress - Safe's account address.
    * @param newOwners - List of new owners for the Safe.
    * @param newThreshold - New threshold value.
+   * @param moduleAddress - The recovery module (one of `getNetworkConfig().modules`).
    * @returns SignatureRequest object.
    */
   async requestGuardianSignatureChallenge(
-      accountAddress: string, newOwners: string[], newThreshold: number
+      accountAddress: string, newOwners: string[], newThreshold: number, moduleAddress?: string
   ) :Promise<SignatureRequest>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/signature/request`;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const path = "/v1/auth/signature/request";
+    const response = await this.client.request(
+        path,
         {
             account: accountAddress,
             newOwners,
             newThreshold,
             chainId: parseInt(this.chainId.toString()),
+            ...(moduleAddress !== undefined ? { moduleAddress } : {}),
         }
     ) as SignatureRequest;
     if (
@@ -455,7 +744,7 @@ export class RecoveryByServiceGuardian {
     ){
         throw new SafeRecoveryServiceSdkError(
             "BAD_DATA",
-            `${fullServiceEndpointUrl} failed`,
+            `${this.client.displayUrl(path)} failed`,
             {
                 cause:ensureError(response),
                 context:{
@@ -463,6 +752,7 @@ export class RecoveryByServiceGuardian {
                     newOwners,
                     newThreshold,
                     chainId: parseInt(this.chainId.toString()),
+                    moduleAddress: moduleAddress ?? null,
                 }
             }
         );
@@ -473,7 +763,8 @@ export class RecoveryByServiceGuardian {
 
   /**
    * Submits one code of a signature request. Once enough codes are verified
-   * (`requiredVerifications`), the guardian signs the recovery hash.
+   * (`requiredVerifications`), the guardian signs the recovery hash of the
+   * module saved on the signature request.
    * @param requestId - ID of the signature request.
    * @param challengeId - ID of the OTP challenge.
    * @param otpChallenge - OTP value.
@@ -489,10 +780,8 @@ export class RecoveryByServiceGuardian {
         guardianSignature?: string;
     }>
   {
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/auth/signature/submit`;
-
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const response = await this.client.request(
+        "/v1/auth/signature/submit",
         {
             requestId,
             challengeId,
@@ -517,8 +806,9 @@ export class RecoveryByServiceGuardian {
    * period, during which the owner can cancel it, before it can be finalized.
    *
    * This function performs the following steps:
-   * 1. Fetches the network configuration for the given chain.
-   * 2. Initializes the `RecoveryByGuardian`.
+   * 1. Picks the recovery module: the one given, else the network's fallback
+   *    (fetched with the network configuration).
+   * 2. Initializes the `RecoveryByGuardian` on that module.
    * 3. Creates a recovery request with the provided account, owners, threshold, and guardian details.
    * 4. Executes the recovery request.
    *
@@ -529,6 +819,8 @@ export class RecoveryByServiceGuardian {
    * @param newThreshold - The new threshold.
    * @param guardianAddress - The guardian's address, from `submitGuardianSignatureChallenge`.
    * @param guardianSignature - The guardian's signature, from `submitGuardianSignatureChallenge`.
+   * @param moduleAddress - The module the signature request was made on. Omitted,
+   *   the network's fallback module is used (it must be the module of the signature request).
    * @returns RecoveryByGuardianRequest - The created recovery request object.
    */
   async createAndExecuteRecoveryRequest(
@@ -536,13 +828,17 @@ export class RecoveryByServiceGuardian {
       newOwners: string[],
       newThreshold: number,
       guardianAddress:string,
-      guardianSignature:string
+      guardianSignature:string,
+      moduleAddress?: string
   ) :Promise<RecoveryByGuardianRequest>{
-      const networkConfig = await getNetworkConfig(this.serviceEndpoint, this.chainId);
+      const recoveryModuleAddress = moduleAddress ?? fallbackRecoveryModule(
+          await getNetworkConfig(this.serviceEndpoint, this.chainId, this.serviceOptions)
+      );
       const recoveryByGuardian = new RecoveryByGuardian(
           this.serviceEndpoint,
           this.chainId,
-          networkConfig.moduleAddress
+          recoveryModuleAddress,
+          this.serviceOptions
       );
 
       const recoveryRequest = await recoveryByGuardian.createRecoveryRequest(
@@ -569,5 +865,146 @@ export class RecoveryByServiceGuardian {
       }
 
       return recoveryRequest;
+  }
+
+  /**
+   * Asks the service to deploy an account that registered before it was
+   * deployed, from the init data it kept (`_factory` / `_factoryData`), and to
+   * pay for it. For a user who lost the wallet before the account's first
+   * transaction: no wallet signature is needed, only a verified-target token
+   * whose target is registered for the account on this chain.
+   *
+   * Answers `pending` (poll with `getSponsoredDeployment` or
+   * `waitForSponsoredDeployment`) or `deployed`. Calling it again while a
+   * deployment is pending sends nothing; after a failure it starts the next
+   * attempt. A refusal throws a `SafeRecoveryServiceSdkError` whose
+   * `details.reason` is a `SponsoredDeploymentRefusalReason` (e.g.
+   * `no-init-data`, `factory-not-sponsored`, `limit-target`).
+   *
+   * Check `getNetworkConfig().sponsorships.deployment` first: the network must
+   * sponsor deployments and list the account's factory.
+   * @param accountAddress - The undeployed account (from `TargetVerification.lookupAccounts`).
+   * @param verifiedTargetToken - From `TargetVerification.submitVerification`.
+   */
+  async requestSponsoredDeployment(
+      accountAddress: string,
+      verifiedTargetToken: string
+  ): Promise<SponsoredDeployment> {
+    assertVerifiedTargetToken(verifiedTargetToken);
+    const path = "/v1/auth/accounts/deploy";
+    const response = await this.client.request(
+        path,
+        {
+            account: accountAddress,
+            chainId: parseInt(this.chainId.toString()),
+            verifiedTargetToken,
+        }
+    );
+    if (!isSponsoredDeployment(response)) {
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            {
+                context:{
+                    account: accountAddress,
+                    chainId: parseInt(this.chainId.toString()),
+                }
+            }
+        );
+    }
+    return response;
+  }
+
+  /**
+   * Reads the state of the sponsored deployment of an account on this chain.
+   * Needs no credential.
+   * @param accountAddress - The account.
+   * @returns The deployment, or null when none was requested for the account on this chain.
+   */
+  async getSponsoredDeployment(
+      accountAddress: string
+  ): Promise<SponsoredDeploymentState | null> {
+    const path = "/v1/auth/accounts/deployment";
+    let response;
+    try {
+        response = await this.client.request(
+            path,
+            {
+                account: accountAddress,
+                chainId: parseInt(this.chainId.toString()),
+            },
+            "get"
+        );
+    } catch (err) {
+        if (err instanceof SafeRecoveryServiceSdkError && err.code === "HTTP_NOT_FOUND") {
+            return null;
+        }
+        throw err;
+    }
+    if (!isSponsoredDeployment(response)) {
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${this.client.displayUrl(path)} failed`,
+            {
+                context:{
+                    account: accountAddress,
+                    chainId: parseInt(this.chainId.toString()),
+                }
+            }
+        );
+    }
+    return response as SponsoredDeploymentState;
+  }
+
+  /**
+   * Polls `getSponsoredDeployment` until the deployment is no longer pending.
+   * Call it after `requestSponsoredDeployment` answered `pending`.
+   * @param accountAddress - The account.
+   * @param options.timeoutMs - How long to wait (default 10 minutes).
+   * @param options.pollIntervalMs - The time between two reads (default 5 seconds).
+   * @returns The deployment, `deployed` or `failed` (with its `failureReason`).
+   * @throws {SafeRecoveryServiceSdkError} TIMEOUT when it is still pending after `timeoutMs`,
+   *   HTTP_NOT_FOUND when no deployment was requested.
+   */
+  async waitForSponsoredDeployment(
+      accountAddress: string,
+      options: { timeoutMs?: number, pollIntervalMs?: number } = {}
+  ): Promise<SponsoredDeploymentState> {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_DEPLOYMENT_TIMEOUT_MS;
+    const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_DEPLOYMENT_POLL_INTERVAL_MS;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const deployment = await this.getSponsoredDeployment(accountAddress);
+        if (deployment === null) {
+            throw new SafeRecoveryServiceSdkError(
+                "HTTP_NOT_FOUND",
+                "No sponsored deployment was requested for this account on this chain",
+                {
+                    context:{
+                        account: accountAddress,
+                        chainId: parseInt(this.chainId.toString()),
+                    }
+                }
+            );
+        }
+        if (deployment.status !== "pending") {
+            return deployment;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            throw new SafeRecoveryServiceSdkError(
+                "TIMEOUT",
+                `the sponsored deployment is still pending after ${timeoutMs} ms`,
+                {
+                    context:{
+                        account: accountAddress,
+                        chainId: parseInt(this.chainId.toString()),
+                        attempts: deployment.attempts,
+                    }
+                }
+            );
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+    }
   }
 }

@@ -1,6 +1,7 @@
 import { SafeRecoveryServiceSdkError, ensureError } from "./errors";
-import { sendHttpRequest } from "./utils";
-import { generateSIWEMessage } from "./siwe";
+import { ServiceClient, ServiceOptions } from "./utils";
+import { generateSIWEMessage, SiweMessageOptions } from "./siwe";
+import { assertVerifiedTargetToken } from "./targetVerification";
 
 /**
  * A subscription record for Social Recovery Module alerts.
@@ -40,6 +41,7 @@ export class Alerts {
   readonly siweDomain;
   /** Target SIWE URI. */
   readonly siweUri;
+  private readonly client: ServiceClient;
 
   /**
    * Create an `Alerts` client.
@@ -47,6 +49,7 @@ export class Alerts {
    * @param chainId - EVM chain ID (bigint form).
    * @param overrides.siweDomain - Target SIWE domain.
    * @param overrides.siweUri - Target SIWE URI..
+   * @param overrides.authentication - The service's API key or bearer token, if it requires one.
    * @example
    * ```ts
    * const alerts = new Alerts("https://safe-recovery.example", 1n, {
@@ -61,24 +64,26 @@ export class Alerts {
       overrides: {
         siweDomain?: string,
         siweUri?: string
-      } = {}
+      } & ServiceOptions = {}
   ) {
       this.serviceEndpoint = serviceEndpoint;
       this.chainId = chainId;
       this.siweDomain = overrides.siweDomain?? "service://safe-recovery-service";
       this.siweUri = overrides.siweUri?? "service://safe-recovery-service";
+      this.client = new ServiceClient(serviceEndpoint, overrides.authentication);
   }
 
   /**
    * Generate a SIWE statement to retrieve all subscriptions for `accountAddress`.
    * @param ownerAddress - The safe owner address.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead).
    * @returns SIWE message string to sign by an owner.
    * @example
    * ```ts
    * const msg = alerts.getSubscriptionsSiweStatementToSign("0xabc...");
    * ```
    */
-  getSubscriptionsSiweStatementToSign(ownerAddress: string): string{
+  getSubscriptionsSiweStatementToSign(ownerAddress: string, siweOptions?: SiweMessageOptions): string{
     let statement =
         "I request to retrieve all Social Recovery Module alert subscriptions linked to my account";
     try {
@@ -87,7 +92,8 @@ export class Alerts {
           statement,
           this.chainId,
           this.siweDomain,
-          this.siweUri
+          this.siweUri,
+          siweOptions
         );
     } catch (err) {
         const error = ensureError(err);
@@ -113,7 +119,8 @@ export class Alerts {
    * @param accountAddress - The safe address whose subscriptions to fetch.
    * @param ownerAddress - The safe owner address.
    * @param siweMessage - SIWE message to sign by an owner.
-   * @param siweOwnerSignature - Signature attesting to the SIWE message.
+   * @param siweOwnerSignature - Signature attesting to the SIWE message (ERC-6492-wrapped
+   *   with the account's deployment data for an account that is not deployed yet).
    * @returns Promise resolving to an array of {@link AlertsSubscription}.
    * @example
    * ```ts
@@ -128,9 +135,9 @@ export class Alerts {
       siweMessage: string,
       siweOwnerSignature: string 
   ):Promise<AlertsSubscription[]> {
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/alerts/subscriptions`;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/alerts/subscriptions");
+    const response = await this.client.request(
+        "/v1/alerts/subscriptions",
         {
             account: accountAddress,
             owner: ownerAddress,
@@ -141,6 +148,13 @@ export class Alerts {
         "get"
     ) as {subscriptions:AlertsSubscription[]};
     const subscriptions = response["subscriptions"] as AlertsSubscription[];
+    if (!Array.isArray(subscriptions)) {
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${fullServiceEndpointUrl} failed`,
+            { context: { response: JSON.stringify(response) } }
+        );
+    }
     for(const element of subscriptions){
         if (
             typeof element !== 'object' ||
@@ -175,6 +189,7 @@ export class Alerts {
    * @param accountAddress - The safe address.
    * @param ownerAddress - The safe owner address.
    * @param email - Target email address to receive alerts.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead).
    * @returns SIWE message string to sign by an owner.
    * @example
    * ```ts
@@ -182,10 +197,10 @@ export class Alerts {
    * ```
    */
   createEmailSubscriptionSiweStatementToSign(
-    accountAddress: string, ownerAddress: string, email: string
+    accountAddress: string, ownerAddress: string, email: string, siweOptions?: SiweMessageOptions
   ): string{
       return this.createSubscriptionSiweStatementToSign(
-          accountAddress, ownerAddress, "email", email
+          accountAddress, ownerAddress, "email", email, siweOptions
       );
   }
 
@@ -225,6 +240,7 @@ export class Alerts {
    * @param ownerAddress - The safe owner address.
    * @param channel - Delivery channel ("sms" | "email").
    * @param channelTarget - Target identifier (phone number for SMS, email address for email).
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead).
    * @returns SIWE message string to sign by an owner.
    * @example
    * ```ts
@@ -236,6 +252,7 @@ export class Alerts {
     ownerAddress: string,
     channel: "sms" | "email",
     channelTarget: string,
+    siweOptions?: SiweMessageOptions
   ): string{
     let statement =
         "I agree to receive Social Recovery Module alert notifications for {{account}} on all supported chains sent to {{target}} (via {{channel}})";
@@ -251,7 +268,8 @@ export class Alerts {
       statement,
       this.chainId,
       this.siweDomain,
-      this.siweUri
+      this.siweUri,
+      siweOptions
     );
   }
 
@@ -262,8 +280,9 @@ export class Alerts {
    * @param channel - Delivery channel ("sms" | "email").
    * @param channelTarget - Target identifier (phone number for SMS, email address for email).
    * @param siweMessage - SIWE message to sign by an owner.
-   * @param siweOwnerSignature - Signature attesting to the SIWE message.
-   * @returns Promise resolving to the new `subscriptionId`.
+   * @param siweOwnerSignature - Signature attesting to the SIWE message (ERC-6492-wrapped
+   *   with the account's deployment data for an account that is not deployed yet).
+   * @returns Promise resolving to the new `subscriptionId`, to activate with the code sent to the target.
    */
   async createSubscription(
       accountAddress: string,
@@ -273,9 +292,9 @@ export class Alerts {
       siweMessage: string,
       siweOwnerSignature: string
   ):Promise<string> {
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/alerts/subscribe`;
-    const response = await sendHttpRequest(
-        fullServiceEndpointUrl,
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/alerts/subscribe");
+    const response = await this.client.request(
+        "/v1/alerts/subscribe",
         {
             account: accountAddress,
             owner: ownerAddress,
@@ -318,6 +337,73 @@ export class Alerts {
   }
 
   /**
+   * Create a new subscription with a verified-target token, from
+   * `TargetVerification.submitVerification` for the same channel and target:
+   * the subscription is created active, with no code sent and no
+   * `activateSubscription`. The owner's SIWE signature and the owner check are
+   * still required, with the statement of `createSubscriptionSiweStatementToSign`.
+   *
+   * The token is checked before the SIWE message, so a refused token (403
+   * `Invalid or expired verifiedTargetToken`) leaves the message's nonce unused.
+   * @param accountAddress - The safe address.
+   * @param ownerAddress - The safe owner address.
+   * @param channel - Delivery channel ("sms" | "email").
+   * @param channelTarget - Target identifier (phone number for SMS, email address for email).
+   * @param siweMessage - SIWE message to sign by an owner.
+   * @param siweOwnerSignature - Signature attesting to the SIWE message.
+   * @param verifiedTargetToken - The token proving control of the target.
+   * @returns The new `subscriptionId`, and `active: true`.
+   */
+  async createSubscriptionWithVerifiedTarget(
+      accountAddress: string,
+      ownerAddress: string,
+      channel: "sms" | "email",
+      channelTarget: string,
+      siweMessage: string,
+      siweOwnerSignature: string,
+      verifiedTargetToken: string
+  ):Promise<{subscriptionId: string, active: boolean}> {
+    assertVerifiedTargetToken(verifiedTargetToken);
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/alerts/subscribe");
+    const response = await this.client.request(
+        "/v1/alerts/subscribe",
+        {
+            account: accountAddress,
+            owner: ownerAddress,
+            chainId: parseInt(this.chainId.toString()),
+            channel,
+            target: channelTarget,
+            message: siweMessage,
+            signature: siweOwnerSignature,
+            verifiedTargetToken,
+        }
+    )
+    if (
+        typeof response !== 'object' ||
+        response === null ||
+        Array.isArray(response) ||
+        typeof response["subscriptionId"] !== 'string'
+    ){
+        throw new SafeRecoveryServiceSdkError(
+            "BAD_DATA",
+            `${fullServiceEndpointUrl} failed`,
+            {
+                context:{
+                    account: accountAddress,
+                    owner: ownerAddress,
+                    chainId: parseInt(this.chainId.toString()),
+                    channel,
+                }
+            }
+        );
+    }
+    return {
+        subscriptionId: response["subscriptionId"],
+        active: response["active"] === true,
+    };
+  }
+
+  /**
    * Activate a subscription using an OTP challenge delivered to the channel target.
    * @param subscriptionId - The subscription to activate.
    * @param otpChallenge - The OTP received by the user.
@@ -326,8 +412,8 @@ export class Alerts {
   async activateSubscription(
       subscriptionId: string, otpChallenge: string
   ): Promise<boolean>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/alerts/activate`;
-    const response = await sendHttpRequest(fullServiceEndpointUrl, {
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/alerts/activate");
+    const response = await this.client.request("/v1/alerts/activate", {
         subscriptionId,
         challenge: otpChallenge
     });
@@ -367,8 +453,8 @@ export class Alerts {
       siweMessage: string,
       siweOwnerSignature: string
   ): Promise<boolean>{
-    const fullServiceEndpointUrl = `${this.serviceEndpoint}/v1/alerts/unsubscribe`;
-    const response = await sendHttpRequest(fullServiceEndpointUrl, {
+    const fullServiceEndpointUrl = this.client.displayUrl("/v1/alerts/unsubscribe");
+    const response = await this.client.request("/v1/alerts/unsubscribe", {
         subscriptionId,
         owner: ownerAddress,
         chainId: parseInt(this.chainId.toString()),
@@ -400,13 +486,14 @@ export class Alerts {
   /**
    * Generate a SIWE statement to unsubscribe from **all** alert subscriptions for `owner`.
    * @param ownerAddress - The safe owner address.
+   * @param siweOptions - Optional `expirationTime` (at most 24 hours ahead).
    * @returns SIWE message string to sign.
    * @example
    * ```ts
    * const msg = alerts.unsubscribeSiweStatementToSign("0xabc...");
    * ```
    */
-  unsubscribeSiweStatementToSign(ownerAddress: string): string{
+  unsubscribeSiweStatementToSign(ownerAddress: string, siweOptions?: SiweMessageOptions): string{
     const statement =
         "I request to unsubscribe from all Social Recovery Module alert subscriptions linked to my account";
         return generateSIWEMessage(
@@ -414,7 +501,8 @@ export class Alerts {
           statement,
           this.chainId,
           this.siweDomain,
-          this.siweUri
+          this.siweUri,
+          siweOptions
         );
   }
 }
